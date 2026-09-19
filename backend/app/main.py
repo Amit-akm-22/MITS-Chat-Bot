@@ -1,0 +1,228 @@
+"""
+MITS AI Chatbot — FastAPI Application Entry Point.
+
+Production-ready RAG chatbot for Madhav Institute of Technology & Science.
+Uses Ollama (Qwen 3B + 7B), pgvector (hybrid search), and LangGraph (orchestration).
+"""
+
+import time
+import logging
+from contextlib import asynccontextmanager
+from fastapi import FastAPI, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+
+from app.config import get_settings
+from app.core.logging_config import setup_logging
+from app.models.database import init_db
+from app.api import chat, documents, admin, health, graph_admin
+
+settings = get_settings()
+setup_logging(settings.LOG_LEVEL)
+logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup and shutdown events."""
+    logger.info("="*50)
+    logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    logger.info("="*50)
+
+    # 1. Check PostgreSQL + pgvector Connection
+    try:
+        await init_db()
+        logger.info("✅ PostgreSQL DB connected & pgvector initialized")
+    except Exception as e:
+        logger.error(f"❌ PostgreSQL connection failed: {e}")
+
+    # 2. Check Ollama Connection
+    from app.services.llm_service import check_ollama_health
+    try:
+        ollama_ok = await check_ollama_health()
+        if ollama_ok:
+            logger.info(f"✅ Ollama connected at {settings.OLLAMA_BASE_URL} (Primary: {settings.OLLAMA_MODEL}, Escalation: {settings.OLLAMA_ESCALATION_MODEL})")
+        else:
+            logger.warning(f"⚠️ Ollama connection failed! Make sure Ollama is running.")
+    except Exception as e:
+        logger.error(f"❌ Ollama connection error: {e}")
+
+    # Check embedding model
+    from app.services.embeddings import check_embedding_model, generate_embedding
+    try:
+        emb_ok = await check_embedding_model()
+        if not emb_ok:
+            logger.warning(f"⚠️ Embedding model {settings.EMBEDDING_MODEL} not found in Ollama!")
+        else:
+            logger.info(f"✅ Embedding model ready: {settings.EMBEDDING_MODEL} ({settings.EMBEDDING_DIMENSION}d)")
+            # Warm‑up the embedding model to avoid lazy loading on first request
+            try:
+                await generate_embedding("warm up")
+                logger.info("✅ Embedding model warmed up")
+            except Exception as e:
+                logger.warning(f"⚠️ Embedding warm‑up failed: {e}")
+    except Exception as e:
+        logger.error(f"❌ Embedding model error: {e}")
+
+    # 3. Check Redis Connection
+    import redis.asyncio as redis
+    try:
+        r = redis.from_url(settings.REDIS_URL)
+        await r.ping()
+        logger.info(f"✅ Redis connected successfully at {settings.REDIS_URL}")
+        await r.close()
+    except Exception as e:
+        logger.error(f"❌ Redis connection failed: {e}")
+
+    # 4. Check Celery Connection
+    from app.celery_app import celery_app
+    try:
+        # Pinging Celery workers
+        i = celery_app.control.inspect()
+        active = i.active() if i else None
+        if active:
+            logger.info(f"✅ Celery workers connected: {list(active.keys())}")
+        else:
+            logger.warning("⚠️ No Celery workers found! Background tasks will be queued but not processed until a worker starts.")
+    except Exception as e:
+        logger.error(f"❌ Celery connection check failed: {e}")
+
+    # Pre-load reranker model
+    try:
+        from app.services.reranker import get_reranker
+        get_reranker()
+        logger.info("✅ Reranker model loaded (ms-marco-MiniLM-L-6-v2)")
+    except Exception as e:
+        logger.warning(f"⚠️ Reranker model failed to load: {e}")
+
+    # Initialize Langfuse
+    try:
+        from app.services.observability import observability
+        if observability.client:
+            logger.info("✅ Langfuse observability connected")
+        else:
+            logger.info("ℹ️ Langfuse disabled (set LANGFUSE_ENABLED=true to enable)")
+    except Exception as e:
+        logger.error(f"❌ Langfuse connection error: {e}")
+
+    # ── Column migration guard ─────────────────────────────
+    # Adds trust_score and source_type to existing document_chunks tables.
+    # Safe to run repeatedly (IF NOT EXISTS).
+    try:
+        from sqlalchemy import text
+        from app.models.database import engine
+        async with engine.begin() as conn:
+            await conn.execute(text(
+                "ALTER TABLE document_chunks "
+                "ADD COLUMN IF NOT EXISTS trust_score FLOAT NOT NULL DEFAULT 0.5"
+            ))
+            await conn.execute(text(
+                "ALTER TABLE document_chunks "
+                "ADD COLUMN IF NOT EXISTS source_type VARCHAR(30) NOT NULL DEFAULT 'web_crawl'"
+            ))
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_dc_source_type "
+                "ON document_chunks (source_type)"
+            ))
+        logger.info("✅ DB migration: trust_score & source_type columns ready")
+    except Exception as e:
+        logger.warning(f"⚠️ Column migration warning (may already exist): {e}")
+
+    # ── Auto-seed Golden Knowledge ─────────────────────────
+    # Seeds verified MITS knowledge on first startup. Idempotent — the single
+    # implementation lives in ingestion_pipeline.seed_golden_knowledge_from_files
+    # (shared by the seed script, the admin reseed endpoint, and full_ingest.py).
+    try:
+        from app.models.database import async_session
+        from app.services.ingestion_pipeline import seed_golden_knowledge_from_files
+        async with async_session() as db:
+            seeded = await seed_golden_knowledge_from_files(db)
+        if seeded:
+            logger.info(f"✅ Golden knowledge auto-seed complete: {seeded} chunks indexed")
+        else:
+            logger.info("ℹ️ Golden knowledge already present — skipping seed")
+    except Exception as e:
+        logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
+
+    logger.info("="*50)
+    logger.info("✅ Startup checks complete. Application is ready.")
+    logger.info("="*50)
+
+    yield
+
+    logger.info("Shutting down gracefully...")
+
+
+
+
+app = FastAPI(
+    title=settings.APP_NAME,
+    version=settings.APP_VERSION,
+    description="Production AI assistant for MITS Gwalior — hybrid RAG with LangGraph orchestration",
+    lifespan=lifespan,
+)
+
+# ── CORS ─────────────────────────────────────────────────
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=[
+        "https://chatbot.mitsgwalior.in",
+        "http://localhost:3000",
+        "http://localhost:3100",
+        "http://localhost:5173",
+    ],
+    allow_credentials=True,
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+    max_age=86400,
+)
+
+# ── Security Headers Middleware ──────────────────────────
+@app.middleware("http")
+async def add_security_headers(request: Request, call_next):
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["X-XSS-Protection"] = "1; mode=block"
+    response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
+# ── Request timing middleware ────────────────────────────
+@app.middleware("http")
+async def add_timing_header(request: Request, call_next):
+    start = time.time()
+    response = await call_next(request)
+    elapsed = round((time.time() - start) * 1000, 1)
+    response.headers["X-Response-Time-Ms"] = str(elapsed)
+    return response
+
+
+# ── Global exception handler ────────────────────────────
+@app.exception_handler(Exception)
+async def global_exception_handler(request: Request, exc: Exception):
+    logger.error(f"Unhandled error: {exc}", exc_info=True)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "An internal error occurred. Please try again."},
+    )
+
+
+# ── Register routers ────────────────────────────────────
+app.include_router(chat.router)
+app.include_router(documents.router)
+app.include_router(admin.router)
+app.include_router(graph_admin.router)
+app.include_router(health.router)
+
+
+# ── Root endpoint ────────────────────────────────────────
+@app.get("/")
+async def root():
+    return {
+        "name": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "status": "running",
+        "architecture": "LangGraph + pgvector + Qwen2.5",
+        "docs": "/docs",
+    }

@@ -1,0 +1,625 @@
+"""
+Ingestion Pipeline — Full orchestrator for data processing.
+
+Orchestrates: Crawl → Extract → Classify → Chunk → Embed → Store
+
+Replaces document_processor.py + web_scraper.py with a unified pipeline.
+Handles both crawled web pages and uploaded documents.
+"""
+
+import os
+import csv
+import uuid
+import time
+import hashlib
+import logging
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional
+
+import httpx
+from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select, func, text
+
+from app.config import get_settings
+from app.models.database import Document, DocumentChunk
+from app.services.crawler_service import SmartCrawler
+from app.services.pdf_service import extract_text
+from app.services.page_classifier import classify_page
+from app.services.chunking_service import semantic_chunk
+from app.services.embeddings import generate_embeddings_batch
+from app.services.pgvector_store import get_pgvector_store
+from app.celery_app import enqueue_graph_extraction
+
+logger = logging.getLogger(__name__)
+settings = get_settings()
+
+
+# ── Document Ingestion (file uploads) ────────────────────
+
+async def ingest_document(
+    db: AsyncSession,
+    file_path: str,
+    document_id: str,
+    filename: str,
+    category: Optional[str] = None,
+    source_url: Optional[str] = None,
+    trust_score: float = 0.75,
+    source_type: str = "uploaded",
+) -> int:
+    """
+    Full ingestion pipeline for an uploaded document.
+
+    Steps: Extract → Classify → Chunk → Embed → Store in pgvector
+    Returns: number of chunks indexed
+
+    trust_score / source_type default to the "uploaded" tier (0.75) but can be
+    overridden — e.g. PDFs discovered on the official site during a crawl.
+    """
+    # Step 1: Extract text
+    logger.info(f"Extracting text from {filename}")
+    raw_text = extract_text(file_path)
+    if not raw_text or len(raw_text.strip()) < 20:
+        logger.warning(f"Insufficient text from {filename}")
+        return 0
+
+    # Step 2: Classify
+    classification = classify_page(
+        url=source_url or "",
+        text=raw_text,
+        filename=filename,
+    )
+    final_category = category or classification["category"]
+
+    # Step 3: Semantic chunking
+    chunks = semantic_chunk(raw_text)
+    if not chunks:
+        return 0
+    logger.info(f"Split {filename} into {len(chunks)} semantic chunks")
+
+    # Step 4: Generate embeddings
+    embeddings = await generate_embeddings_batch(chunks)
+    logger.info(f"Generated {len(embeddings)} embeddings for {filename}")
+
+    # Step 5: Store in pgvector
+    store = get_pgvector_store()
+    metadata = [
+        {
+            "document_id": document_id,
+            "filename": filename,
+            "chunk_index": i,
+            "category": final_category,
+            "source_url": source_url or "",
+            "trust_score": trust_score,
+            "source_type": source_type,
+        }
+        for i in range(len(chunks))
+    ]
+
+    count = await store.add_chunks(db, chunks, embeddings, metadata)
+    logger.info(f"Indexed {count} chunks from {filename}")
+    return count
+
+
+# ── Local Directory Sweep (data/documents/) ──────────────
+
+async def ingest_local_documents(
+    db: AsyncSession,
+    directory: Optional[str] = None,
+    category: Optional[str] = None,
+) -> Dict:
+    """
+    Ingest every supported file sitting in a local directory (default: UPLOAD_DIR).
+
+    Closes the gap where files dropped into data/documents/ were never ingested
+    unless POSTed through the upload API. Idempotent: files whose content hash
+    already exists in `documents.metadata_json->>'content_hash'` are skipped.
+
+    Returns: {files_ingested, files_skipped, chunks_indexed}
+    """
+    directory = directory or settings.UPLOAD_DIR
+    dir_path = Path(directory)
+    if not dir_path.exists():
+        logger.warning(f"Local documents directory not found: {directory}")
+        return {"files_ingested": 0, "files_skipped": 0, "chunks_indexed": 0}
+
+    ingested = skipped = total_chunks = 0
+
+    for file_path in sorted(dir_path.iterdir()):
+        if not file_path.is_file():
+            continue
+        if file_path.suffix.lower() not in settings.ALLOWED_EXTENSIONS:
+            continue
+
+        content = file_path.read_bytes()
+        content_hash = hashlib.md5(content).hexdigest()
+
+        # Dedup by content hash
+        existing = await db.execute(
+            select(func.count(Document.id)).where(
+                Document.metadata_json.op("->>")(text("'content_hash'")) == content_hash
+            )
+        )
+        if (existing.scalar() or 0) > 0:
+            logger.debug(f"Skipping already-ingested file: {file_path.name}")
+            skipped += 1
+            continue
+
+        document_id = str(uuid.uuid4())
+        doc = Document(
+            id=document_id,
+            filename=file_path.name,
+            file_type=file_path.suffix[1:].lower(),
+            file_size=len(content),
+            category=category,
+            source_url=str(file_path),
+            status="processing",
+            metadata_json={"content_hash": content_hash, "source_type": "uploaded"},
+        )
+        db.add(doc)
+        await db.flush()
+
+        try:
+            count = await ingest_document(
+                db, str(file_path), document_id, file_path.name, category=category,
+            )
+        except Exception as e:
+            logger.error(f"Failed to ingest local file {file_path.name}: {e}")
+            count = 0
+
+        doc.status = "indexed" if count else "failed"
+        doc.chunk_count = count
+        doc.indexed_at = datetime.now(timezone.utc)
+        await db.commit()
+
+        if count:
+            ingested += 1
+            total_chunks += count
+            enqueue_graph_extraction(document_id)
+        else:
+            skipped += 1
+
+    logger.info(
+        f"Local sweep of {directory}: {ingested} ingested, {skipped} skipped, "
+        f"{total_chunks} chunks"
+    )
+    return {"files_ingested": ingested, "files_skipped": skipped, "chunks_indexed": total_chunks}
+
+
+# ── Crawled PDF Ingestion ────────────────────────────────
+
+async def ingest_pdf_url(
+    db: AsyncSession,
+    url: str,
+    category: Optional[str] = None,
+    trust_score: float = 0.85,
+    source_type: str = "uploaded",
+) -> int:
+    """
+    Download a single PDF by URL and run it through the document pipeline.
+
+    Used to ingest PDFs the crawler discovers (notices, syllabi, ordinances) —
+    content that was previously collected as `pdf_urls` but never ingested.
+    Idempotent: a PDF whose `source_url` already exists is skipped.
+    """
+    existing = await db.execute(
+        select(func.count(Document.id)).where(Document.source_url == url)
+    )
+    if (existing.scalar() or 0) > 0:
+        logger.debug(f"Skipping already-ingested PDF: {url}")
+        return 0
+
+    try:
+        async with httpx.AsyncClient(timeout=60, follow_redirects=True, verify=False) as client:
+            resp = await client.get(url)
+            resp.raise_for_status()
+            content = resp.content
+    except Exception as e:
+        logger.warning(f"Failed to download PDF {url}: {e}")
+        return 0
+
+    if not content or len(content) < 100:
+        logger.warning(f"Empty/short PDF skipped: {url}")
+        return 0
+
+    document_id = str(uuid.uuid4())
+    display_name = url.rsplit("/", 1)[-1] or f"{document_id}.pdf"
+    if not display_name.lower().endswith(".pdf"):
+        display_name += ".pdf"
+
+    os.makedirs(settings.UPLOAD_DIR, exist_ok=True)
+    file_path = os.path.join(settings.UPLOAD_DIR, f"{document_id}.pdf")
+    with open(file_path, "wb") as f:
+        f.write(content)
+
+    content_hash = hashlib.md5(content).hexdigest()
+    doc = Document(
+        id=document_id,
+        filename=display_name,
+        file_type="pdf",
+        file_size=len(content),
+        category=category,
+        source_url=url,
+        status="processing",
+        metadata_json={"content_hash": content_hash, "source_type": source_type},
+    )
+    db.add(doc)
+    await db.flush()
+
+    try:
+        count = await ingest_document(
+            db, file_path, document_id, display_name,
+            category=category, source_url=url,
+            trust_score=trust_score, source_type=source_type,
+        )
+    except Exception as e:
+        logger.error(f"Failed to ingest PDF {url}: {e}")
+        count = 0
+
+    doc.status = "indexed" if count else "failed"
+    doc.chunk_count = count
+    doc.indexed_at = datetime.now(timezone.utc)
+    await db.commit()
+
+    if count:
+        enqueue_graph_extraction(document_id)
+    return count
+
+
+async def ingest_pdf_urls(
+    db: AsyncSession,
+    urls: List[str],
+    category: Optional[str] = None,
+    trust_score: float = 0.85,
+    source_type: str = "uploaded",
+    max_pdfs: Optional[int] = None,
+) -> Dict:
+    """Batch-download and ingest a list of PDF URLs (deduped). Returns summary stats."""
+    unique_urls = list(dict.fromkeys(urls))  # preserve order, drop dupes
+    if max_pdfs:
+        unique_urls = unique_urls[:max_pdfs]
+
+    ingested = skipped = total_chunks = 0
+    for url in unique_urls:
+        count = await ingest_pdf_url(db, url, category, trust_score, source_type)
+        if count > 0:
+            ingested += 1
+            total_chunks += count
+        else:
+            skipped += 1
+
+    logger.info(
+        f"PDF ingestion: {ingested} ingested, {skipped} skipped "
+        f"(of {len(unique_urls)} URLs), {total_chunks} chunks"
+    )
+    return {"pdfs_ingested": ingested, "pdfs_skipped": skipped, "chunks_indexed": total_chunks}
+
+
+# ── Curated Knowledge Base Upload ────────────────────────
+
+async def ingest_markdown_file(
+    db: AsyncSession, 
+    text: str, 
+    filename: str, 
+    source: str = "manual_upload",
+    category: str = "general",
+) -> int:
+    """
+    Ingest a curated, pre-cleaned Markdown file (Golden Knowledge).
+
+    These files bypass extraction/classification and receive the maximum
+    trust_score of 1.0, guaranteeing they surface above crawled pages
+    during hybrid retrieval and cross-encoder reranking.
+
+    Args:
+        text:     Full Markdown/text content
+        filename: Display filename for citations
+        source:   Source identifier (e.g. 'manual_upload', 'seed_faqs')
+        category: Knowledge category tag (e.g. 'admissions', 'placements')
+    """
+    # 1. Semantic chunking
+    chunks = semantic_chunk(text)
+    if not chunks:
+        return 0
+    logger.info(f"Split curated knowledge '{filename}' into {len(chunks)} chunks")
+
+    # 2. Embed all chunks
+    embeddings = await generate_embeddings_batch(chunks)
+
+    # 3. Create document record (trust = 1.0 — manually verified)
+    store = get_pgvector_store()
+    document_id = str(uuid.uuid4())
+    content_hash = hashlib.md5(text.encode()).hexdigest()
+
+    doc = Document(
+        id=document_id,
+        filename=filename,
+        file_type="md",
+        file_size=len(text),
+        chunk_count=len(chunks),
+        category=category,
+        source_url=source,
+        status="indexed",
+        metadata_json={
+            "trust_score": 1.0,
+            "source_type": "golden_knowledge",
+            "content_hash": content_hash,
+        },
+    )
+    db.add(doc)
+
+    # 4. Chunk metadata — golden knowledge marker
+    metadata = [
+        {
+            "document_id": document_id,
+            "filename": filename,
+            "chunk_index": i,
+            "category": category,
+            "source_url": source,
+            "trust_score": 1.0,            # ← highest trust, will be boosted in RRF
+            "source_type": "golden_knowledge",
+        }
+        for i in range(len(chunks))
+    ]
+
+    # 5. Bulk insert into pgvector
+    count = await store.add_chunks(db, chunks, embeddings, metadata)
+    await db.commit()
+    logger.info(f"Golden knowledge ingested: {count} chunks from '{filename}' (trust=1.0)")
+
+    # Build the knowledge graph for this document in the background (non-blocking).
+    enqueue_graph_extraction(document_id)
+    return count
+
+
+# ── Golden Knowledge Seeding (shared) ────────────────────
+
+def _project_root() -> Path:
+    """Repo root, derived from UPLOAD_DIR (=<root>/data/documents)."""
+    return Path(settings.UPLOAD_DIR).resolve().parent.parent
+
+
+def faq_csv_to_markdown(csv_path: Path) -> str:
+    """
+    Convert an FAQ CSV (question, answer, category[, priority]) into a
+    category-grouped markdown document. Returns "" if the file is missing/empty.
+
+    Single source of truth for the CSV→markdown conversion previously duplicated
+    across main.py startup, the reseed endpoint, and the seed script.
+    """
+    csv_path = Path(csv_path)
+    if not csv_path.exists():
+        return ""
+    rows = []
+    with open(csv_path, newline="", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            q = (row.get("question") or "").strip().strip('"')
+            a = (row.get("answer") or "").strip().strip('"')
+            cat = (row.get("category") or "General").strip()
+            if q and a:
+                rows.append((cat, q, a))
+    if not rows:
+        return ""
+    lines = ["# MITS Gwalior — Verified FAQ Knowledge Base\n"]
+    current = None
+    for cat, q, a in sorted(rows, key=lambda x: x[0]):
+        if cat != current:
+            lines.append(f"\n## {cat}\n")
+            current = cat
+        lines.append(f"\n**Q: {q}**\n\nA: {a}\n")
+    return "\n".join(lines)
+
+
+async def seed_golden_knowledge_from_files(
+    db: AsyncSession, project_root: Optional[str] = None, *, force: bool = False,
+) -> int:
+    """
+    Seed golden knowledge (trust 1.0) from `mits_faqs.csv` + `data/golden_knowledge.md`.
+
+    Idempotent: unless `force`, it no-ops when golden chunks already exist. Callers
+    that want a clean reseed should DELETE existing golden chunks first, then call
+    with force=True. Returns the number of chunks seeded.
+
+    This is the single implementation used by app startup, the admin reseed
+    endpoint, the seed script, and the full-ingest orchestrator.
+    """
+    root = Path(project_root) if project_root else _project_root()
+
+    if not force:
+        existing = await db.execute(
+            select(func.count(DocumentChunk.id)).where(
+                DocumentChunk.source_type == "golden_knowledge"
+            )
+        )
+        if (existing.scalar() or 0) > 0:
+            logger.info("Golden knowledge already present — skipping seed")
+            return 0
+
+    seeded = 0
+    md = faq_csv_to_markdown(root / "mits_faqs.csv")
+    if md:
+        seeded += await ingest_markdown_file(
+            db, md, "MITS_Verified_FAQ_Knowledge_Base.md",
+            source="seed_faqs_csv", category="faq",
+        )
+    golden_md = root / "data" / "golden_knowledge.md"
+    if golden_md.exists():
+        seeded += await ingest_markdown_file(
+            db, golden_md.read_text(encoding="utf-8"), "MITS_Golden_Knowledge_Base.md",
+            source="golden_knowledge_md", category="general",
+        )
+    logger.info(f"Golden knowledge seeded: {seeded} chunks")
+    return seeded
+
+
+# ── Website Crawl + Ingest ───────────────────────────────
+
+async def crawl_and_ingest(
+    db: AsyncSession,
+    base_url: str = None,
+    max_pages: int = None,
+    seed_urls: List[str] = None,
+) -> Dict:
+    """
+    Full pipeline: Crawl MITS website → Extract → Classify → Chunk → Embed → Store
+
+    Returns stats about the crawl.
+    """
+    start = time.time()
+
+    # Step 1: Crawl
+    crawler = SmartCrawler(base_url=base_url, max_pages=max_pages, seed_urls=seed_urls)
+    pages = await crawler.crawl()
+
+    if not pages:
+        return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
+
+    total_chunks = 0
+    pages_processed = 0
+    ingested_doc_ids: List[str] = []
+
+    for page in pages:
+        try:
+            # Step 2: Classify
+            classification = classify_page(url=page["url"], text=page["text"])
+
+            # Step 3: Chunk
+            full_text = ""
+            if page.get("title"):
+                full_text += f"{page['title']}\n\n"
+            full_text += page["text"]
+
+            chunks = semantic_chunk(full_text)
+            if not chunks:
+                continue
+
+            # Step 4: Deduplicate — skip page if content hash already in DB
+            content_hash = hashlib.md5(full_text[:500].encode()).hexdigest()
+            existing = await db.execute(
+                select(func.count(Document.id)).where(
+                    Document.metadata_json.op("->>")(text("'content_hash'")) == content_hash
+                )
+            )
+            if (existing.scalar() or 0) > 0:
+                logger.debug(f"Skipping duplicate page: {page.get('url', '?')}")
+                continue
+
+            # Step 5: Embed
+            embeddings = await generate_embeddings_batch(chunks)
+
+            # Step 6: Store
+            doc_id = str(uuid.uuid4())
+            page_title = page.get("title") or page["url"]
+
+            # Create document record
+            doc = Document(
+                id=doc_id,
+                filename=page_title[:500],
+                file_type="html",
+                file_size=len(page["text"]),
+                chunk_count=len(chunks),
+                category=classification["category"],
+                source_url=page["url"],
+                status="indexed",
+                metadata_json={
+                    "trust_score": classification["trust_score"],
+                    "department": classification["department"],
+                    # Keep source_type consistent with the chunk rows ("web_crawl");
+                    # the classifier's finer page type (website/notice/document)
+                    # is preserved separately as `page_type`.
+                    "source_type": "web_crawl",
+                    "page_type": classification["source_type"],
+                    "content_hash": content_hash,
+                },
+            )
+            db.add(doc)
+
+            store = get_pgvector_store()
+            metadata = [
+                {
+                    "document_id": doc_id,
+                    "filename": page_title[:500],
+                    "chunk_index": i,
+                    "category": classification["category"],
+                    "source_url": page["url"],
+                    "trust_score": classification.get("trust_score", 0.5),
+                    "source_type": "web_crawl",
+                }
+                for i in range(len(chunks))
+            ]
+
+            count = await store.add_chunks(db, chunks, embeddings, metadata)
+            total_chunks += count
+            pages_processed += 1
+            ingested_doc_ids.append(doc_id)
+
+            # ── Commit per-page so data is visible immediately ──
+            await db.commit()
+            logger.info(
+                f"Stored page {pages_processed}: '{page_title[:60]}' "
+                f"({count} chunks, total={total_chunks})"
+            )
+
+        except Exception as e:
+            logger.error(f"Error ingesting page {page.get('url', '?')}: {e}")
+
+    # Final commit (no-op if all per-page commits succeeded, but safe to call)
+    await db.commit()
+
+    # Queue graph extraction per ingested page (after commit so chunks are visible
+    # to the background worker). Non-blocking — the crawl response returns immediately.
+    for doc_id in ingested_doc_ids:
+        enqueue_graph_extraction(doc_id)
+
+    elapsed = round(time.time() - start, 1)
+    result = {
+        "status": "completed",
+        "pages_processed": pages_processed,
+        "chunks_indexed": total_chunks,
+        "pdf_urls_found": len(crawler.pdf_urls),
+        "pdf_urls": list(dict.fromkeys(crawler.pdf_urls)),  # deduped, for downstream PDF ingestion
+        "errors": len(crawler.errors),
+        "elapsed_seconds": elapsed,
+    }
+    logger.info(
+        f"Crawl+Ingest complete: {pages_processed} pages, {total_chunks} chunks, "
+        f"{result['pdf_urls_found']} PDFs found, {result['errors']} errors ({elapsed}s)"
+    )
+    return result
+
+
+# ── Reindex All ──────────────────────────────────────────
+
+async def reindex_all(db: AsyncSession, batch_size: int = 128) -> int:
+    """
+    Re-embed every existing chunk in place: recompute each chunk's vector from its
+    stored `chunk_text`, leaving text, trust_score, source_type and metadata intact.
+
+    This is the correct, non-destructive meaning of "reindex" — used after an
+    embedding-model change. It replaces the previous implementation, which:
+      - built file paths from `doc.filename` (uploads are saved as `{uuid}{ext}`, so
+        no file was ever found), and
+      - re-ingested every document (golden, web) as trust-0.75 `uploaded`,
+        corrupting trust scores and wiping golden/crawl chunks that can't be rebuilt
+        from disk.
+
+    Returns the number of chunks re-embedded.
+    """
+    result = await db.execute(select(DocumentChunk).order_by(DocumentChunk.id))
+    chunks = result.scalars().all()
+    if not chunks:
+        logger.info("Reindex: no chunks to re-embed")
+        return 0
+
+    total = 0
+    for i in range(0, len(chunks), batch_size):
+        batch = chunks[i:i + batch_size]
+        embeddings = await generate_embeddings_batch([c.chunk_text for c in batch])
+        for chunk, emb in zip(batch, embeddings):
+            chunk.embedding = emb.tolist() if hasattr(emb, "tolist") else list(emb)
+        await db.commit()
+        total += len(batch)
+        logger.info(f"Reindex: re-embedded {total}/{len(chunks)} chunks")
+
+    logger.info(f"Reindex complete: {total} chunks re-embedded")
+    return total

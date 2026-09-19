@@ -1,0 +1,125 @@
+services:
+  # ── PostgreSQL + pgvector ──────────────────────────
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: mits-postgres
+    environment:
+      POSTGRES_DB: mits_chatbot
+      POSTGRES_USER: mits
+      POSTGRES_PASSWORD: mits_password
+    # No host port mapping to avoid conflict with host PostgreSQL
+    # ports:
+    #   - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mits -d mits_chatbot"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── Redis ──────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: mits-redis
+    # No host port mapping to avoid conflict with host Redis
+    # ports:
+    #   - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # ── FastAPI Backend ────────────────────────────────
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    image: mits-backend:latest
+    container_name: mits-backend
+    ports:
+      - "8100:8100"
+    env_file:
+      - ./backend/.env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+
+  celery-worker:
+    image: mits-backend:latest
+    container_name: mits-celery
+    command: celery -A app.celery_app worker --loglevel=info --concurrency=2
+    env_file:
+      - ./backend/.env
+    volumes:
+      - ./data:/app/data
+    environment:
+      - OLLAMA_BASE_URL=http://ollama:11434
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+      ollama:
+        condition: service_started
+    restart: unless-stopped
+
+  # ── Langfuse (Observability) ───────────────────────
+  langfuse:
+    image: langfuse/langfuse:2
+    container_name: mits-langfuse
+    ports:
+      - "3001:3000"
+    environment:
+      DATABASE_URL: postgresql://mits:mits_password@postgres:5432/langfuse
+      NEXTAUTH_URL: http://localhost:3001
+      NEXTAUTH_SECRET: langfuse-secret-change-me
+      SALT: langfuse-salt-change-me
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: unless-stopped
+
+  # ── Ollama (AI Engine) ─────────────────────────────
+  ollama:
+    image: ollama/ollama:latest
+    container_name: mits-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - ollama_data:/root/.ollama
+    restart: unless-stopped
+
+
+  # ── Next.js Frontend ───────────────────────────────
+  frontend:
+    build:
+      context: ./frontend-v2
+      dockerfile: Dockerfile
+      args:
+        NEXT_PUBLIC_API_URL: "http://localhost:8100/api"
+    container_name: mits-frontend
+    ports:
+      - "3100:3100"
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  ollama_data:

@@ -1,0 +1,10 @@
+# MITS Knowledge-Graph nightly maintenance (OS cron alternative to Celery beat).
+#
+# Install:
+#   sudo cp deployment/cron/mits-graph-maintenance.cron /etc/cron.d/mits-graph-maintenance
+#   sudo chmod 644 /etc/cron.d/mits-graph-maintenance
+#
+# Use EITHER this cron file OR the mits-celery-beat.service — not both.
+#
+# m h dom mon dow user  command
+30 2 * * *   mits   cd /opt/mits-chatbot/backend && /opt/mits-chatbot/venv/bin/python -m scripts.run_maintenance >> /var/log/mits-graph-maint.log 2>&1

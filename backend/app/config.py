@@ -1,0 +1,112 @@
+"""
+Application configuration using Pydantic Settings.
+All secrets and environment-specific values are loaded from .env file.
+"""
+
+from pydantic_settings import BaseSettings
+from functools import lru_cache
+from typing import List
+from pathlib import Path
+import os
+
+
+class Settings(BaseSettings):
+    # ── App ──────────────────────────────────────────────
+    APP_NAME: str = "MITS AI Chatbot"
+    APP_VERSION: str = "2.0.0"
+    DEBUG: bool = False
+    LOG_LEVEL: str = "INFO"
+
+    # ── Server ───────────────────────────────────────────
+    HOST: str = "0.0.0.0"
+    PORT: int = 8000
+    WORKERS: int = 4
+
+    # ── Database (PostgreSQL + pgvector) ─────────────────
+    DATABASE_URL: str = "postgresql+asyncpg://mits:mits_password@localhost:5432/mits_chatbot"
+
+    # ── Redis ────────────────────────────────────────────
+    REDIS_URL: str = "redis://localhost:6379/0"
+    CACHE_TTL: int = 3600  # 1 hour
+    SESSION_MEMORY_TTL: int = 3600  # 1 hour session memory
+
+    # ── Ollama ───────────────────────────────────────────
+    OLLAMA_BASE_URL: str = "http://localhost:11434"
+    OLLAMA_MODEL: str = "qwen2.5:3b"
+    OLLAMA_ESCALATION_MODEL: str = "qwen2.5:7b"
+    OLLAMA_TIMEOUT: int = 120
+
+    # ── Embeddings ───────────────────────────────────────
+    EMBEDDING_MODEL: str = "nomic-embed-text"
+    EMBEDDING_DIMENSION: int = 768
+
+    # ── FAISS (legacy, kept for migration) ───────────────
+    FAISS_INDEX_PATH: str = str(Path(__file__).parent.parent.parent / "data" / "faiss_index")
+
+    # ── Documents ────────────────────────────────────────
+    UPLOAD_DIR: str = str(Path(__file__).parent.parent.parent / "data" / "documents")
+    MAX_UPLOAD_SIZE_MB: int = 50
+    ALLOWED_EXTENSIONS: List[str] = [".pdf", ".docx", ".txt", ".md", ".html", ".png", ".jpg", ".jpeg"]
+
+    # ── RAG Settings ─────────────────────────────────────
+    CHUNK_SIZE: int = 1024
+    CHUNK_OVERLAP: int = 128
+    TOP_K_RESULTS: int = 8
+    RETRIEVAL_TOP_K: int = 20       # Retrieve more, then rerank
+    RERANK_TOP_K: int = 8           # Final top-K after reranking
+    SIMILARITY_THRESHOLD: float = 0.35
+    CONFIDENCE_THRESHOLD: float = 0.5  # Below this → add disclaimer
+
+    # ── Knowledge Graph ──────────────────────────────────
+    GRAPH_RETRIEVAL_ENABLED: bool = True       # fold graph signal into retrieval
+    GRAPH_EXTRACTION_ENABLED: bool = True       # extract entities during ingestion
+    GRAPH_EXTRACTION_MODEL: str = "qwen2.5:7b"  # offline/batch → use the stronger model
+    GRAPH_MAX_HOPS: int = 2                      # neighbourhood expansion depth
+    GRAPH_MAX_ENTITIES_PER_QUERY: int = 8        # seed entities matched per query
+    GRAPH_MAX_CONTEXT_CHUNKS: int = 6            # synthesized relationship chunks fed to RRF
+    GRAPH_ENTITY_FUZZY_THRESHOLD: float = 0.35   # pg_trgm similarity floor for name matching
+    # RRF fusion weights — must be tuned together; graph is additive, not replacing.
+    VECTOR_WEIGHT: float = 0.4
+    BM25_WEIGHT: float = 0.3
+    GRAPH_WEIGHT: float = 0.3
+
+    # ── Security ─────────────────────────────────────────
+    ADMIN_USERNAME: str = "admin"
+    ADMIN_PASSWORD: str = "change_this_password"
+    SECRET_KEY: str = "change-this-to-a-secure-random-string"
+    ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
+
+    # ── Rate Limiting ────────────────────────────────────
+    RATE_LIMIT_REQUESTS: int = 30
+    RATE_LIMIT_WINDOW: int = 60  # seconds
+
+    # ── Celery ───────────────────────────────────────────
+    CELERY_BROKER_URL: str = "redis://localhost:6379/1"
+    CELERY_RESULT_BACKEND: str = "redis://localhost:6379/2"
+
+    # ── Website Scraper ──────────────────────────────────
+    SCRAPER_BASE_URL: str = "https://web.mitsgwalior.in/"
+    SCRAPER_MAX_PAGES: int = 500
+    SCRAPER_DELAY: float = 1.0        # seconds between requests (polite crawling)
+    SCRAPER_TIMEOUT: int = 30         # per-page timeout in seconds
+    SCRAPER_VERIFY_SSL: bool = True   # set False only for dev with broken certs
+    # Comma-separated list of trusted MITS domains the crawler is allowed to follow.
+    # Subdomains of these domains are also allowed.
+    SCRAPER_ALLOWED_DOMAINS: str = "mitsgwalior.in,www.mitsgwalior.in,web.mitsgwalior.in"
+
+    # ── Langfuse Observability ───────────────────────────
+    LANGFUSE_ENABLED: bool = False
+    LANGFUSE_PUBLIC_KEY: str = ""
+    LANGFUSE_SECRET_KEY: str = ""
+    LANGFUSE_HOST: str = "http://localhost:3001"
+
+    class Config:
+        env_file = ".env"
+        env_file_encoding = "utf-8"
+        case_sensitive = True
+
+
+@lru_cache()
+def get_settings() -> Settings:
+    """Cached settings instance — avoids re-reading .env on every call."""
+    return Settings()

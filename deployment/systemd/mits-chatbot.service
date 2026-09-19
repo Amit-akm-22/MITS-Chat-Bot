@@ -1,0 +1,19 @@
+[Unit]
+Description=MITS AI Chatbot Backend (FastAPI)
+After=network.target mysql.service redis.service
+
+[Service]
+Type=simple
+User=mits
+Group=mits
+WorkingDirectory=/opt/mits-chatbot/backend
+Environment=PATH=/opt/mits-chatbot/venv/bin:/usr/local/bin:/usr/bin
+EnvironmentFile=/opt/mits-chatbot/backend/.env
+ExecStart=/opt/mits-chatbot/venv/bin/uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 4
+Restart=always
+RestartSec=5
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

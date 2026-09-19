@@ -1,0 +1,19 @@
+[Unit]
+Description=MITS AI Chatbot Celery Worker
+After=network.target redis.service
+
+[Service]
+Type=simple
+User=mits
+Group=mits
+WorkingDirectory=/opt/mits-chatbot/backend
+Environment=PATH=/opt/mits-chatbot/venv/bin:/usr/local/bin:/usr/bin
+EnvironmentFile=/opt/mits-chatbot/backend/.env
+ExecStart=/opt/mits-chatbot/venv/bin/celery -A app.celery_app worker --loglevel=info --concurrency=2
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

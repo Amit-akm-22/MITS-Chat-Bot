@@ -1,0 +1,21 @@
+[Unit]
+Description=MITS AI Chatbot Celery Beat (scheduler for nightly graph maintenance)
+After=network.target redis.service
+
+[Service]
+Type=simple
+User=mits
+Group=mits
+WorkingDirectory=/opt/mits-chatbot/backend
+Environment=PATH=/opt/mits-chatbot/venv/bin:/usr/local/bin:/usr/bin
+EnvironmentFile=/opt/mits-chatbot/backend/.env
+# Beat dispatches scheduled tasks (see celery_app.beat_schedule) to the worker.
+# A running mits-celery.service worker is required to execute them.
+ExecStart=/opt/mits-chatbot/venv/bin/celery -A app.celery_app beat --loglevel=info
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

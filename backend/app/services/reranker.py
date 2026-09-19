@@ -1,0 +1,137 @@
+"""
+Cross-Encoder Reranker — ms-marco-MiniLM-L-6-v2.
+
+Two-stage scoring:
+  1. Cross-encoder (semantic relevance): 0-1 normalized score
+  2. Trust multiplier: boosts Golden Knowledge above equivalent web results
+
+Golden Knowledge chunks win ANY tie-break — by design.
+"""
+
+import logging
+import math
+from typing import Dict, List, Optional
+from sentence_transformers import CrossEncoder
+
+logger = logging.getLogger(__name__)
+
+_reranker: Optional[CrossEncoder] = None
+
+
+def get_reranker() -> CrossEncoder:
+    """Lazy-load and cache the reranker model singleton."""
+    global _reranker
+    if _reranker is None:
+        logger.info("Loading reranker model: cross-encoder/ms-marco-MiniLM-L-6-v2")
+        _reranker = CrossEncoder(
+            "cross-encoder/ms-marco-MiniLM-L-6-v2",
+            max_length=512,
+        )
+        logger.info("Reranker model loaded")
+    return _reranker
+
+
+def _sigmoid(x: float) -> float:
+    """Normalize raw cross-encoder logit to 0-1 range."""
+    return 1.0 / (1.0 + math.exp(-x))
+
+
+def _trust_multiplier(trust: float) -> float:
+    """
+    Post-rerank trust score multiplier.
+
+    Golden Knowledge (trust=1.0) gets a 1.5x bonus so it consistently
+    outranks low-trust web-crawled content on equivalent relevance.
+    This is the KEY mechanism that makes VERIFIED data appear first.
+    """
+    if trust >= 0.99:
+        return 1.50   # Golden Knowledge — manually verified, maximum authority
+    elif trust >= 0.70:
+        return 1.15   # Uploaded documents — medium trust
+    return 1.00       # Web-crawled pages — default, no boost
+
+
+def rerank(
+    question: str,
+    candidates: List[Dict],
+    top_k: int = 5,
+    score_key: str = "text",
+    min_score: float = -10.0,  # Lowered: web-crawled nav chunks can score very low
+) -> List[Dict]:
+    """
+    Rerank retrieved chunks using cross-encoder + trust-score multiplier.
+
+    Two-stage scoring:
+    1. Cross-encoder (ms-marco-MiniLM-L-6-v2) computes semantic relevance
+    2. Trust multiplier boosts Golden Knowledge chunks (verified data)
+
+    Args:
+        question:   The user's question (after query rewriting)
+        candidates: List of dicts with 'text' key containing chunk text
+        top_k:      Number of top results to return after reranking
+        score_key:  Key in each candidate dict containing the text
+        min_score:  Raw score threshold — candidates below this are filtered out
+                    (prevents junk chunks from polluting the context)
+
+    Returns:
+        Top-K candidates sorted by final_score (sigmoid(cross_encoder) × trust_multiplier)
+    """
+    if not candidates:
+        return []
+
+    model = get_reranker()
+
+    # Build query-document pairs — concatenate question with chunk text for best reranking
+    pairs = [(question, c.get(score_key, "")[:500]) for c in candidates]  # Truncate to 500 chars for speed
+
+    # Score all pairs — raw logits from cross-encoder
+    raw_scores = model.predict(pairs)
+
+    # Attach scores with trust multiplier
+    scored = []
+    for i, raw_score in enumerate(raw_scores):
+        raw_score = float(raw_score)
+
+        # Filter out clearly irrelevant chunks early
+        if raw_score < min_score:
+            logger.debug(f"Filtered chunk (score={raw_score:.2f}): {candidates[i].get('filename', '?')}")
+            continue
+
+        trust = float(candidates[i].get("trust_score", 0.5))
+        # Normalize to [0,1] then apply trust boost
+        normalized = _sigmoid(raw_score)
+        final_score = normalized * _trust_multiplier(trust)
+
+        candidates[i]["rerank_score"] = round(final_score, 4)
+        candidates[i]["raw_rerank_score"] = round(raw_score, 4)
+        candidates[i]["normalized_score"] = round(normalized, 4)
+        scored.append(candidates[i])
+
+    # Sort by final score (descending)
+    ranked = sorted(scored, key=lambda x: x["rerank_score"], reverse=True)
+
+    # Always include at least 1 VERIFIED chunk if one exists in candidates,
+    # even if its cross-encoder score is mediocre
+    top_k_result = ranked[:top_k]
+    verified_in_top = any(c.get("trust_score", 0) >= 0.99 for c in top_k_result)
+
+    if not verified_in_top:
+        # Find the best VERIFIED chunk from ranked (even if outside top_k)
+        verified_chunks = [c for c in ranked if c.get("trust_score", 0) >= 0.99]
+        if verified_chunks:
+            # Replace the lowest-scoring non-verified chunk with the best verified one
+            non_verified = [c for c in top_k_result if c.get("trust_score", 0) < 0.99]
+            if non_verified:
+                worst_non_verified = min(non_verified, key=lambda c: c["rerank_score"])
+                top_k_result = [c for c in top_k_result if c != worst_non_verified]
+                top_k_result.append(verified_chunks[0])
+                # Re-sort after injection
+                top_k_result = sorted(top_k_result, key=lambda x: x["rerank_score"], reverse=True)
+
+    logger.info(
+        f"Reranker: {len(candidates)} candidates → {len(top_k_result)} results | "
+        f"top_score={top_k_result[0]['rerank_score'] if top_k_result else 'n/a'} | "
+        f"verified_count={sum(1 for c in top_k_result if c.get('trust_score', 0) >= 0.99)}"
+    )
+
+    return top_k_result
