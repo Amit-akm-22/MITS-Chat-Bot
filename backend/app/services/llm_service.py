@@ -1,9 +1,20 @@
 """
-Ollama LLM Service — Dual-model (3B fast + 7B escalation).
+Groq LLM Service — Dual-model (8B fast + 70B escalation).
 
-Qwen2.5:3b handles 80% of simple questions (2-4s on CPU).
-Qwen2.5:7b handles complex multi-hop reasoning (5-8s on CPU).
-All responses are structured JSON with confidence scores.
+[SWITCHED FROM OLLAMA → GROQ]
+Originally this service called a locally-running Ollama server using Qwen2.5:3b
+and Qwen2.5:7b on a Dell R750xs CPU. Replaced with Groq Cloud API for:
+  - ~300 ms response time (vs 2-4 s on CPU)
+  - No local hardware dependency
+  - Compatible OpenAI-style API format
+
+Groq primary model   : qwen/qwen3.8-27b      → fast 80% of queries (~300 ms)
+Groq escalation model: openai/gpt-oss-120b    → complex multi-hop reasoning
+
+To revert to Ollama:
+  1. Comment out all Groq code blocks marked # [GROQ]
+  2. Uncomment all Ollama code blocks marked # [OLLAMA — DISABLED]
+  3. Restore OLLAMA_* env vars in .env and config.py
 """
 
 import re
@@ -12,10 +23,17 @@ import json
 import logging
 from typing import AsyncGenerator, Dict, List, Optional
 
+# [GROQ] Import the official Groq Python SDK
+from groq import AsyncGroq
+
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
+
+# [GROQ] Initialise the async Groq client once at module load.
+# Uses GROQ_API_KEY from settings (loaded from .env).
+_groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
 
 # ── System Prompt (Maximum Accuracy) ────────────────────
 SYSTEM_PROMPT = """\
@@ -316,62 +334,55 @@ async def generate_response(
         }
 
     prompt = build_rag_prompt(question, context_chunks, memory_context)
-    model = settings.OLLAMA_MODEL  # escalation disabled — always use fast 3B model
 
-    payload = {
-        "model": model,
-        "prompt": prompt,
-        "system": SYSTEM_PROMPT,
-        "stream": False,
-        "options": {
-            "temperature": 0.15,        # Low → more deterministic, factual
-            "top_p": 0.85,
-            "top_k": 40,
-            "num_predict": 512,          # Reduced from 1024/1536 for speed
-            "repeat_penalty": 1.15,     # Prevent repetition
-            "num_ctx": 4096,            # Reduced from 8192 for ~2x speed
-            "stop": ["</answer>", "══"],  # Hard stop markers
-        },
-    }
+    # ── [OLLAMA — DISABLED] Ollama non-streaming call ──────────────────────
+    # Removed: httpx POST to {OLLAMA_BASE_URL}/api/generate with Qwen2.5:3b.
+    # The payload format was: {model, prompt, system, stream:false, options:{...}}
+    # Response field was: response.json()["response"]
+    # ──────────────────────────────────────────────────────────────────────
+
+    # [GROQ] Select model: use escalation model for complex queries, fast model otherwise.
+    model = settings.GROQ_ESCALATION_MODEL if use_escalation else settings.GROQ_MODEL
 
     try:
-        async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT) as client:
-            response = await client.post(
-                f"{settings.OLLAMA_BASE_URL}/api/generate",
-                json=payload,
+        # [GROQ] Call Groq Cloud API using OpenAI-compatible chat completions format.
+        # System prompt goes in the "system" role; the RAG prompt in "user" role.
+        completion = await _groq_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user",   "content": prompt},
+            ],
+            temperature=0.15,       # Low → deterministic, factual answers
+            max_tokens=768,         # Enough for a full structured JSON answer
+            top_p=0.85,
+            stream=False,
+        )
+
+        raw_response = completion.choices[0].message.content.strip()
+        parsed = _parse_structured_output(raw_response)
+        parsed["model_used"] = model
+
+        # ── Hallucination guard: validate contact details against context ──
+        answer = parsed.get("answer", "")
+        if not _validate_no_hallucination(answer, context_chunks):
+            logger.error(
+                f"Hallucination detected in answer for '{question[:60]}'. "
+                f"Replacing with fallback. Raw answer: {answer[:200]}"
             )
-            response.raise_for_status()
-            raw_response = response.json().get("response", "").strip()
+            parsed["answer"] = _NO_CONTEXT_FALLBACK
+            parsed["confidence"] = 0.10
+            parsed["sources_used"] = []
 
-            parsed = _parse_structured_output(raw_response)
-            parsed["model_used"] = model
+        logger.info(
+            f"Generated response | model={model} | confidence={parsed.get('confidence', 0):.2f} "
+            f"| answer_len={len(parsed.get('answer', ''))}"
+        )
+        return parsed
 
-            # ── Hallucination guard: validate contact details against context ──
-            answer = parsed.get("answer", "")
-            if not _validate_no_hallucination(answer, context_chunks):
-                logger.error(
-                    f"Hallucination detected in answer for '{question[:60]}'. "
-                    f"Replacing with fallback. Raw answer: {answer[:200]}"
-                )
-                parsed["answer"] = _NO_CONTEXT_FALLBACK
-                parsed["confidence"] = 0.10
-                parsed["sources_used"] = []
-
-            logger.info(
-                f"Generated response | model={model} | confidence={parsed.get('confidence', 0):.2f} "
-                f"| answer_len={len(parsed.get('answer', ''))}"
-            )
-            return parsed
-
-    except httpx.TimeoutException:
-        logger.error(f"Ollama timeout with model {model}")
-        return _error_response("Response is taking too long. Please try a shorter question or try again in a moment.", model)
-    except httpx.HTTPError as e:
-        logger.error(f"Ollama HTTP error: {e}")
-        return _error_response("I'm having trouble generating a response right now. Please try again.", model)
     except Exception as e:
-        logger.error(f"Ollama unexpected error: {e}")
-        return _error_response("An unexpected error occurred. Please try again.", model)
+        logger.error(f"Groq API error: {e}")
+        return _error_response("I'm having trouble generating a response right now. Please try again.", model)
 
 
 # ── Streaming Generation ─────────────────────────────────
@@ -396,116 +407,100 @@ async def generate_response_stream(
     memory_context: str = "",
 ) -> AsyncGenerator[str, None]:
     """
-    Stream response tokens from Ollama.
+    Stream response tokens from Groq.
 
-    Intelligent streaming: detects when the LLM outputs the answer field
-    from the JSON envelope and streams only the clean answer text to the user.
+    [SWITCHED FROM OLLAMA → GROQ]
+    Ollama streamed newline-delimited JSON objects from /api/generate where
+    each line had a "response" field with the next token. We had complex logic
+    to detect and strip the JSON envelope ({"answer":"..."}) around the text.
+
+    Groq uses the OpenAI streaming format: Server-Sent Events (SSE) where each
+    chunk is a ChatCompletionChunkChoice with a delta.content field.
+    We still detect and strip the JSON envelope so only clean answer text is
+    streamed to the browser.
     """
     prompt = build_rag_prompt(question, context_chunks, memory_context)
-    
     logger.debug(f"===== GENERATED LLM PROMPT =====\n{prompt}\n================================")
 
-    payload = {
-        "model": settings.OLLAMA_MODEL,
-        "prompt": prompt,
-        "system": SYSTEM_PROMPT,
-        "stream": True,
-        "options": {
-            "temperature": 0.15,
-            "top_p": 0.85,
-            "top_k": 40,
-            "num_predict": 512,          # Reduced from 1024 for speed
-            "repeat_penalty": 1.15,
-            "num_ctx": 4096,            # Reduced from 8192 for ~2x speed
-            "stop": ["</answer>", "══"],
-        },
-    }
+    # ── [OLLAMA — DISABLED] Streaming payload & httpx.AsyncClient block ───────
+    # Ollama streaming used: POST {OLLAMA_BASE_URL}/api/generate with stream:True
+    # Each SSE line was a JSON object: {"response": "<token>", "done": false}
+    # The code below has been replaced with the Groq streaming equivalent.
+    # ─────────────────────────────────────────────────────────────────────────
+
+    # [GROQ] Use the fast model for streaming (escalation is slower, less useful for SSE UX)
+    model = settings.GROQ_MODEL
 
     try:
-        async with httpx.AsyncClient(timeout=settings.OLLAMA_TIMEOUT) as client:
-            async with client.stream(
-                "POST",
-                f"{settings.OLLAMA_BASE_URL}/api/generate",
-                json=payload,
-            ) as response:
-                response.raise_for_status()
+        # [GROQ] Open a streaming chat completion with Groq
+        stream = await _groq_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user",   "content": prompt},
+            ],
+            temperature=0.15,
+            max_tokens=768,
+            top_p=0.85,
+            stream=True,   # Enable token-by-token streaming
+        )
 
-                # Accumulate the full response for post-processing the JSON envelope
-                buffer = ""
-                in_think = False
-                answer_started = False
-                answer_done = False
+        # Accumulate buffer to detect and strip the JSON envelope
+        buffer = ""
+        answer_started = False
+        answer_done = False
 
-                async for line in response.aiter_lines():
-                    if not line or answer_done:
-                        continue
-                    try:
-                        data = json.loads(line)
-                        token = data.get("response", "")
-                        done = data.get("done", False)
+        async for chunk in stream:
+            if answer_done:
+                break
+            token = chunk.choices[0].delta.content or ""
+            if not token:
+                continue
 
-                        if token:
-                            buffer += token
+            buffer += token
 
-                            # Skip <think>...</think> blocks entirely
-                            if "<think>" in buffer and not in_think:
-                                in_think = True
-                            if in_think:
-                                if "</think>" in buffer:
-                                    # Remove the think block from buffer
-                                    buffer = re.sub(r'<think>.*?</think>', '', buffer, flags=re.DOTALL)
-                                    in_think = False
-                                else:
-                                    continue  # Still inside think block
-
-                            # Detect when we've entered the "answer" field value
-                            if not answer_started:
-                                # Look for the answer field opener
-                                answer_match = re.search(
-                                    r'"answer"\s*:\s*"(.*)', buffer, re.DOTALL
-                                )
-                                if answer_match:
-                                    answer_started = True
-                                    # Stream only the content after the opening quote
-                                    partial = answer_match.group(1)
-                                    # Don't stream if it's empty yet
-                                    if partial:
-                                        # Check if already closed
-                                        clean = _extract_partial_answer(partial)
-                                        if clean:
-                                            yield clean
-                                # Also handle case where model streams plain text (no JSON wrapper)
-                                elif not any(tok in buffer for tok in ['"answer"', '{"', "{ "]):
-                                    # No JSON structure detected yet — stream as plain text
-                                    if len(buffer) > 20:  # Give it 20 chars to detect structure
-                                        answer_started = True
-                                        yield buffer
-                                        buffer = ""
-                            else:
-                                # We're inside the answer field — stream new tokens
-                                # but check if we've hit the closing quote of the answer field
-                                # Find closing (unescaped) quote that ends the answer field
-                                new_content = _get_new_answer_content(buffer, token)
-                                if new_content:
-                                    if new_content.endswith('"') and _is_answer_closed(buffer):
-                                        yield new_content[:-1]
-                                        answer_done = True
-                                    else:
-                                        yield new_content
-
-                        if done:
+            # Detect when we've entered the "answer" field value
+            if not answer_started:
+                answer_match = re.search(r'"answer"\s*:\s*"(.*)', buffer, re.DOTALL)
+                if answer_match:
+                    answer_started = True
+                    partial = answer_match.group(1)
+                    if partial:
+                        end_quote = re.search(r'(?<!\\)"', partial)
+                        if end_quote:
+                            clean = partial[:end_quote.start()]
+                            if clean:
+                                yield clean
+                            answer_done = True
                             break
+                        else:
+                            yield partial
+                # If model outputs plain text with no JSON wrapper, stream it directly
+                elif not any(tok in buffer for tok in ['"answer"', '{"', '{ ']):
+                    if len(buffer) > 20:
+                        answer_started = True
+                        yield buffer
+                        buffer = ""
+            else:
+                # Inside the answer field — check if this token contains the closing unescaped quote
+                end_quote = re.search(r'(?<!\\)"', token)
+                if end_quote:
+                    # Closing quote found: only stream the text before the quote
+                    pre_quote = token[:end_quote.start()]
+                    if pre_quote:
+                        yield pre_quote
+                    answer_done = True
+                    break
+                else:
+                    yield token
 
-                    except json.JSONDecodeError:
-                        continue
-
-                # If we never detected structured JSON, parse what we have and stream the answer
-                if buffer and not answer_started:
-                    parsed = _parse_structured_output(buffer)
-                    yield parsed.get("answer", buffer)
+        # Fallback: if no structured JSON was ever detected, parse the buffer
+        if buffer and not answer_started:
+            parsed = _parse_structured_output(buffer)
+            yield parsed.get("answer", buffer)
 
     except Exception as e:
-        logger.error(f"Ollama streaming error: {e}")
+        logger.error(f"Groq streaming error: {e}")
         yield "I'm sorry, an error occurred while generating the response. Please try again."
 
 
@@ -650,11 +645,30 @@ def _error_response(message: str, model: str) -> Dict:
     }
 
 
+# ── [OLLAMA — DISABLED] Ollama health check ──────────────────────────────
+# Original check: GET {OLLAMA_BASE_URL}/api/tags → 200 OK
+# Replaced with Groq health check below.
+# async def check_ollama_health() -> bool:
+#     try:
+#         async with httpx.AsyncClient(timeout=5) as client:
+#             response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
+#             return response.status_code == 200
+#     except Exception:
+#         return False
+
+
+# [GROQ] Health check — verifies the Groq API key is valid by listing models.
 async def check_ollama_health() -> bool:
-    """Check if Ollama is running and accessible."""
+    """
+    Check if Groq Cloud API is accessible and the API key is valid.
+
+    NOTE: The function is intentionally still named check_ollama_health so that
+    app/main.py startup logic works without modification. Rename if desired.
+    """
     try:
-        async with httpx.AsyncClient(timeout=5) as client:
-            response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
-            return response.status_code == 200
-    except Exception:
+        # Groq list-models endpoint confirms the key is valid
+        models = await _groq_client.models.list()
+        return len(models.data) > 0
+    except Exception as e:
+        logger.warning(f"Groq health check failed: {e}")
         return False

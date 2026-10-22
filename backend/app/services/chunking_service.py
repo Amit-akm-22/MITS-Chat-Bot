@@ -63,7 +63,7 @@ def semantic_chunk(text: str, max_chunk_size: int = None) -> List[str]:
         chunks = _recursive_split(stripped, max_size, overlap, ["\n\n", "\n", ". ", " ", ""])
 
     # Final cleanup: remove empty/tiny fragments
-    result = [c.strip() for c in chunks if len(c.strip()) >= 50]
+    result = [c.strip() for c in chunks if len(c.strip()) >= 15]
     logger.info(f"Chunked into {len(result)} chunks (max_size={max_size}, overlap={overlap})")
     return result
 

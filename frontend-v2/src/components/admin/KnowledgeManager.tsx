@@ -99,7 +99,7 @@ export function KnowledgeManager({ token }: { token: string }) {
 
     if (!finalFile) return;
     setUploadStatus("uploading");
-    
+
     const formData = new FormData();
     formData.append("file", finalFile);
 
@@ -167,11 +167,11 @@ export function KnowledgeManager({ token }: { token: string }) {
             Upload verified knowledge bases, index raw markdown, or trigger intelligent website crawls to keep the MITS AI ecosystem perfectly synced.
           </p>
         </div>
-        
+
         {/* AI Prompt Helper Card */}
         <div className="bg-white/80 backdrop-blur-xl border border-indigo-100/60 rounded-3xl p-6 w-full md:max-w-xl shadow-[0_8px_30px_rgb(0,0,0,0.04)] relative overflow-hidden group">
           <div className="absolute top-0 right-0 w-40 h-40 bg-indigo-500/10 rounded-full blur-3xl -mr-10 -mt-10 pointer-events-none transition-all duration-700 group-hover:bg-indigo-500/20"></div>
-          
+
           <h3 className="text-sm font-bold text-slate-800 flex items-center gap-2 mb-2 relative z-10">
             <Sparkles className="w-4 h-4 text-indigo-500" />
             AI Formatting Prompt
@@ -179,10 +179,10 @@ export function KnowledgeManager({ token }: { token: string }) {
           <p className="text-xs text-slate-500 mb-4 relative z-10">
             Copy this prompt into ChatGPT/Claude along with raw MITS website text to generate perfect Markdown for the "Paste Text" tool below.
           </p>
-          
+
           <div className="relative">
             <pre className="text-[10px] bg-slate-900 border border-slate-800 text-indigo-50 p-4 rounded-2xl overflow-y-auto max-h-48 whitespace-pre-wrap font-mono select-all cursor-text shadow-inner custom-scrollbar relative z-10 leading-relaxed">
-{`You are an expert Data Engineer specializing in Retrieval-Augmented Generation (RAG) vector embeddings. I am building a highly accurate AI Chatbot for Madhav Institute of Technology & Science (MITS Gwalior).
+              {`You are an expert Data Engineer specializing in Retrieval-Augmented Generation (RAG) vector embeddings. I am building a highly accurate AI Chatbot for Madhav Institute of Technology & Science (MITS Gwalior).
 
 I am going to provide you with raw, copy-pasted text from a website, document, or syllabus. Your job is to clean, structure, and convert this raw text into a pristine, highly-semantic "Golden Knowledge" Markdown file optimized for our Recursive Character Text Splitter and pgvector storage.
 
@@ -199,7 +199,7 @@ Here is the raw text to convert:
 
 [PASTE YOUR RAW MITS WEBSITE TEXT HERE]`}
             </pre>
-            <button 
+            <button
               onClick={(e) => {
                 const target = e.currentTarget;
                 const fullPrompt = `You are an expert Data Engineer specializing in Retrieval-Augmented Generation (RAG) vector embeddings. I am building a highly accurate AI Chatbot for Madhav Institute of Technology & Science (MITS Gwalior).\n\nI am going to provide you with raw, copy-pasted text from a website, document, or syllabus. Your job is to clean, structure, and convert this raw text into a pristine, highly-semantic "Golden Knowledge" Markdown file optimized for our Recursive Character Text Splitter and pgvector storage.\n\nFollow these strict rules:\n\n1. FRONTMATTER: You MUST start the file with a YAML frontmatter block containing metadata. Include: title, url (if known, else "unknown"), date (current year or "unknown"), and an array of 5-8 highly relevant tags.\n2. SEMANTIC STRUCTURE: Use clear, hierarchical Markdown headings (H2 ##, H3 ###). Our chunker uses headings and double-newlines as semantic boundaries. Group related concepts under descriptive headings so they are chunked together.\n3. ENTITY PROFILES (CRITICAL): If you are listing people, faculty, courses, or events, use a separate ### heading for each entity (e.g. ### Dr. John Doe) and place all their details (email, phone, bio) immediately underneath it. Do not use giant tables for profiles; use individual heading blocks so the chunker packs them perfectly.\n4. NO HALLUCINATIONS: Do NOT add information that is not present in the source text. \n5. REMOVE JUNK: Strip out navigation menus, footer links, cookie banners, "click here", and irrelevant UI text that got caught in the copy-paste.\n6. CONTEXTUALIZE: MITS is "Madhav Institute of Technology & Science, Gwalior". Ensure the context makes it clear it is talking about MITS Gwalior so the vector embedding captures the semantic meaning properly.\n\nHere is the raw text to convert:\n\n[PASTE YOUR RAW MITS WEBSITE TEXT HERE]`;
@@ -219,7 +219,7 @@ Here is the raw text to convert:
         {/* Golden Knowledge Upload Card */}
         <div className="bg-white p-8 rounded-[2rem] border border-slate-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] hover:shadow-[0_20px_40px_rgb(0,0,0,0.06)] transition-all duration-500 flex flex-col relative overflow-hidden group">
           <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r from-indigo-500 to-purple-500"></div>
-          
+
           <div className="flex items-center justify-between mb-6">
             <div className="flex items-center gap-4">
               <div className="bg-gradient-to-br from-indigo-50 to-indigo-100/50 p-3 rounded-2xl text-indigo-600 shadow-inner">
@@ -230,28 +230,26 @@ Here is the raw text to convert:
                 <p className="text-xs text-slate-500 font-medium">Vector DB Injection</p>
               </div>
             </div>
-            
+
             {/* Method Toggle */}
             <div className="flex bg-slate-100/80 p-1.5 rounded-xl shadow-inner">
               <button
                 onClick={() => setUploadMethod("file")}
-                className={`px-4 py-1.5 text-xs font-bold rounded-lg transition-all ${
-                  uploadMethod === "file" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
-                }`}
+                className={`px-4 py-1.5 text-xs font-bold rounded-lg transition-all ${uploadMethod === "file" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                  }`}
               >
                 File
               </button>
               <button
                 onClick={() => setUploadMethod("paste")}
-                className={`px-4 py-1.5 text-xs font-bold rounded-lg transition-all ${
-                  uploadMethod === "paste" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
-                }`}
+                className={`px-4 py-1.5 text-xs font-bold rounded-lg transition-all ${uploadMethod === "paste" ? "bg-white text-indigo-600 shadow-sm" : "text-slate-500 hover:text-slate-700"
+                  }`}
               >
                 Paste
               </button>
             </div>
           </div>
-          
+
           <p className="text-sm text-slate-500 mb-8 leading-relaxed">
             Add curated Markdown content to bypass the crawler and ingest data directly into the pgvector database with a maximum trust score.
           </p>
@@ -323,7 +321,7 @@ Here is the raw text to convert:
         {/* Smart Crawler Card */}
         <div className="bg-white p-8 rounded-[2rem] border border-slate-100 shadow-[0_8px_30px_rgb(0,0,0,0.04)] hover:shadow-[0_20px_40px_rgb(0,0,0,0.06)] transition-all duration-500 flex flex-col relative overflow-hidden">
           <div className="absolute top-0 left-0 w-full h-1.5 bg-gradient-to-r from-emerald-400 to-teal-500"></div>
-          
+
           <div className="flex items-center gap-4 mb-6">
             <div className="bg-gradient-to-br from-emerald-50 to-emerald-100/50 p-3 rounded-2xl text-emerald-600 shadow-inner">
               <Globe className="w-6 h-6" />
@@ -333,7 +331,7 @@ Here is the raw text to convert:
               <p className="text-xs text-slate-500 font-medium">Automated Scraping</p>
             </div>
           </div>
-          
+
           <p className="text-sm text-slate-500 mb-8 leading-relaxed">
             Trigger the AI web scraper to crawl the official MITS website. This runs as a background celery task and automatically vectorizes outdated content.
           </p>
@@ -348,7 +346,7 @@ Here is the raw text to convert:
                 className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3.5 px-4 outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 transition-all text-sm font-medium text-slate-700"
               />
             </div>
-            
+
             <div className="bg-amber-50/80 border border-amber-200/50 rounded-2xl p-5 flex gap-4 items-start">
               <div className="bg-amber-100 p-2 rounded-full mt-0.5">
                 <AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" />
@@ -474,7 +472,7 @@ Here is the raw text to convert:
                 <X className="w-5 h-5" />
               </button>
             </div>
-            
+
             <div className="flex-1 overflow-y-auto p-6 bg-slate-100/50 space-y-4 custom-scrollbar">
               {loadingChunks ? (
                 <div className="flex justify-center p-12"><Loader2 className="w-8 h-8 animate-spin text-indigo-500" /></div>

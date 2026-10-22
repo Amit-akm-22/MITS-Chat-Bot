@@ -496,7 +496,10 @@ async def chat_stream(
             memory_context = format_memory_for_prompt(memory_ctx)
             prompt = build_rag_prompt(request.question, context_chunks, memory_context)
             
-            with trace_generation(trace, name="llm-generation", model=settings.OLLAMA_MODEL, prompt=prompt) as gen:
+            # [OLLAMA — DISABLED] Originally: model=settings.OLLAMA_MODEL
+            # [GROQ] Model used for streaming generation
+            active_model = getattr(settings, "GROQ_MODEL", getattr(settings, "OLLAMA_MODEL", "qwen/qwen3.8-27b"))
+            with trace_generation(trace, name="llm-generation", model=active_model, prompt=prompt) as gen:
                 full_text = ""
                 async for token in generate_response_stream(request.question, context_chunks, memory_context):
                     full_text += token
@@ -536,7 +539,9 @@ async def chat_stream(
                 question=request.question,
                 answer=clean_answer[:2000],  # Store clean answer, not raw JSON
                 intent=intent,
-                model_used=settings.OLLAMA_MODEL,
+                # [OLLAMA — DISABLED] Originally: model_used=settings.OLLAMA_MODEL,
+                # [GROQ] Record active Groq model
+                model_used=active_model,
                 confidence=calc_conf,
                 citations=[{
                     "title": c.get("filename", "Unknown"),

@@ -44,9 +44,9 @@ import Link from 'next/link';
 
 export default function DeveloperPage() {
   return (
-    <div className="min-h-screen bg-[#0A0A0B] text-white relative overflow-hidden font-sans">
+    <div className="min-h-screen bg-[#0A0A0B] text-white relative font-sans">
       {/* Ambient Background */}
-      <div className="absolute inset-0 w-full h-full overflow-hidden pointer-events-none">
+      <div className="fixed inset-0 w-full h-full overflow-hidden pointer-events-none z-0">
         <div className="absolute top-0 left-1/4 w-[500px] h-[500px] bg-violet-600/[0.05] rounded-full mix-blend-normal filter blur-[120px] animate-pulse" />
         <div className="absolute bottom-1/4 right-1/4 w-[400px] h-[400px] bg-indigo-500/[0.05] rounded-full mix-blend-normal filter blur-[100px] animate-pulse delay-700" />
       </div>
@@ -84,26 +84,26 @@ export default function DeveloperPage() {
           </motion.div>
 
           <h1 className="text-4xl sm:text-5xl font-extrabold tracking-tight mb-4 text-white">
-            Ayan Ahmed Khan
+            Amit Manmode
           </h1>
           <p className="text-lg text-white/50 max-w-2xl mb-8">
             Full-Stack Developer & AI Enthusiast. Creator of the MITS AI Copilot, focused on building intelligent systems that enhance educational accessibility.
           </p>
 
           <div className="flex flex-wrap justify-center gap-4">
-            <a href="https://ayanahmedkhan.vercel.app/" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
+            <a href="https://amitmanmode.me/" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
               <ExternalLink className="w-5 h-5 text-white/70 group-hover:text-violet-400 transition-colors" />
               <span className="text-sm font-medium group-hover:text-white transition-colors">Portfolio</span>
             </a>
-            <a href="https://github.com/AyanAhmedKhan" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
+            <a href="https://github.com/Amit-akm-22" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
               <GithubIcon className="w-5 h-5 text-white/70 group-hover:text-violet-400 transition-colors" />
               <span className="text-sm font-medium group-hover:text-white transition-colors">GitHub</span>
             </a>
-            <a href="https://www.linkedin.com/in/ayan-ahmed-khan-95978620a/" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
+            <a href="https://www.linkedin.com/in/amit-manmode-5b1a23328/" target="_blank" rel="noopener noreferrer" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
               <LinkedinIcon className="w-5 h-5 text-white/70 group-hover:text-violet-400 transition-colors" />
               <span className="text-sm font-medium group-hover:text-white transition-colors">LinkedIn</span>
             </a>
-            <a href="mailto:ayan.ahmedkhan591@gmail.com" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
+            <a href="mailto:amitmanmode01@gmail.com" className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.1] transition-colors group">
               <Mail className="w-5 h-5 text-white/70 group-hover:text-violet-400 transition-colors" />
               <span className="text-sm font-medium group-hover:text-white transition-colors">Contact</span>
             </a>

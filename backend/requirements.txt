@@ -24,8 +24,15 @@ httpx==0.27.2
 # ── LangChain + LangGraph ───────────────────────────
 langchain==0.3.14
 langchain-community==0.3.14
-langchain-ollama==0.3.0
+# [OLLAMA — DISABLED] langchain-ollama was the LangChain integration for Ollama.
+# Kept here for reference; uncomment if reverting to Ollama.
+# langchain-ollama==0.3.0
 langgraph==0.2.60
+
+# ── Groq Cloud API (Active LLM Backend) ─────────────
+# Official Groq Python SDK — replaces the Ollama httpx calls.
+# Docs: https://pypi.org/project/groq/
+groq>=0.9.0
 
 # ── Smart Crawling + Extraction ─────────────────────
 crawl4ai==0.4.248

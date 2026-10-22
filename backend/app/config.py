@@ -30,11 +30,38 @@ class Settings(BaseSettings):
     CACHE_TTL: int = 3600  # 1 hour
     SESSION_MEMORY_TTL: int = 3600  # 1 hour session memory
 
-    # ── Ollama ───────────────────────────────────────────
+    # ══════════════════════════════════════════════════════════════
+    # [OLLAMA — EMBEDDINGS & LOCAL FALLBACK]
+    # ──────────────────────────────────────────────────────────────
+    # Ollama is running in the container (port 11434) and serves:
+    #   - nomic-embed-text (768d) embeddings for pgvector vector search
+    #
+    # [OLLAMA LLM — DISABLED / COMMENTED OUT AS PRIMARY GENERATOR]
+    # Originally, text answers and query rewriting were generated locally
+    # using Qwen2.5 (3B / 7B) on Ollama.
+    # We replaced the LLM generation with Groq Cloud API for ~300ms speed.
+    # To revert text generation back to Ollama:
+    #   1. Set Groq client to disabled or re-enable Ollama code blocks in:
+    #      app/services/llm_service.py and app/services/query_rewriter.py
+    #   2. Use OLLAMA_MODEL / OLLAMA_ESCALATION_MODEL below.
+    # ══════════════════════════════════════════════════════════════
     OLLAMA_BASE_URL: str = "http://localhost:11434"
     OLLAMA_MODEL: str = "qwen2.5:3b"
     OLLAMA_ESCALATION_MODEL: str = "qwen2.5:7b"
     OLLAMA_TIMEOUT: int = 120
+
+    # ══════════════════════════════════════════════════════════════
+    # [GROQ CLOUD API — ACTIVE LLM BACKEND]
+    # ──────────────────────────────────────────────────────────────
+    # Groq provides ultra-fast inference (~300 ms) via Cloud API.
+    # - GROQ_MODEL: qwen/qwen3.8-27b (Fast primary model for chat & rewrite)
+    # - GROQ_ESCALATION_MODEL: openai/gpt-oss-120b (Complex multi-hop reasoning)
+    # Docs: https://console.groq.com/docs/openai
+    # ══════════════════════════════════════════════════════════════
+    GROQ_API_KEY: str = ""
+    GROQ_MODEL: str = "qwen/qwen3.8-27b"
+    GROQ_ESCALATION_MODEL: str = "openai/gpt-oss-120b"
+    GROQ_TIMEOUT: int = 30
 
     # ── Embeddings ───────────────────────────────────────
     EMBEDDING_MODEL: str = "nomic-embed-text"

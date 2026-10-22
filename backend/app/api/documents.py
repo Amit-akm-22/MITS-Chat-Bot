@@ -214,6 +214,43 @@ async def delete_document(
     return {"status": "ok", "message": "Document deleted"}
 
 
+@router.get("/{document_id}/chunks")
+async def get_document_chunks(
+    document_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Fetch all text chunks for a given document (for admin inspection)."""
+    doc = await db.get(Document, document_id)
+    if not doc:
+        raise HTTPException(404, "Document not found")
+
+    result = await db.execute(
+        select(DocumentChunk)
+        .where(DocumentChunk.document_id == document_id)
+        .order_by(DocumentChunk.chunk_index)
+    )
+    chunks = result.scalars().all()
+
+    return {
+        "document_id": document_id,
+        "filename": doc.filename,
+        "total_chunks": len(chunks),
+        "chunks": [
+            {
+                "id": c.id,
+                "chunk_index": c.chunk_index,
+                "chunk_text": c.chunk_text,
+                "trust_score": c.trust_score,
+                "source_type": c.source_type,
+                "source_url": c.source_url,
+            }
+            for c in chunks
+        ],
+    }
+
+
+
+
 @router.post("/reindex", response_model=ReindexResponse)
 async def reindex_documents(
     request: ReindexRequest,

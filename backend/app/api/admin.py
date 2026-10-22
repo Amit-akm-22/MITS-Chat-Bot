@@ -143,19 +143,18 @@ async def get_analytics(
         system_health["redis"] = f"unreachable"
         logger.warning(f"Admin health-check: Redis error: {e}")
 
-    # 3. Ollama check
+    # 3. LLM (Groq) & Ollama check
+    # [OLLAMA — DISABLED FOR LLM GENERATION]
+    # Originally checked: GET {settings.OLLAMA_BASE_URL}/api/tags for {settings.OLLAMA_MODEL}
+    # Primary generation is now handled by Groq Cloud API.
+    # To revert to Ollama: restore the Ollama tags check.
     try:
-        async with httpx.AsyncClient(timeout=3.0) as client:
-            resp = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
-            if resp.status_code == 200:
-                models = [m["name"] for m in resp.json().get("models", [])]
-                has_llm = any(settings.OLLAMA_MODEL in m for m in models)
-                system_health["ollama"] = "ok" if has_llm else f"missing {settings.OLLAMA_MODEL}"
-            else:
-                system_health["ollama"] = "error"
+        from app.services.llm_service import check_ollama_health
+        groq_ok = await check_ollama_health()
+        system_health["ollama"] = "ok (groq)" if groq_ok else "groq unreachable"
     except Exception as e:
-        system_health["ollama"] = "unreachable"
-        logger.warning(f"Admin health-check: Ollama error: {e}")
+        system_health["ollama"] = f"groq error: {e}"
+        logger.warning(f"Admin health-check: Groq error: {e}")
 
     # Daily chat counts (last 7 days)
     daily_counts_res = await db.execute(

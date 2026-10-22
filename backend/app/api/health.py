@@ -68,28 +68,33 @@ async def check_health(db: AsyncSession = Depends(get_db)):
         status_dict["redis"] = f"error: {e}"
         status_dict["status"] = "degraded"
 
-    # 4. Ollama + Models Check
+    # 4. LLM & Embeddings Check
+    # [OLLAMA — DISABLED FOR LLM GENERATION]
+    # Primary LLM generation is handled by Groq Cloud API.
+    # Ollama is still used to host nomic-embed-text for vector embeddings.
+    try:
+        from app.services.llm_service import check_ollama_health
+        groq_ok = await check_ollama_health()
+        status_dict["ollama"] = "ok (groq)" if groq_ok else "groq unreachable"
+        if not groq_ok:
+            status_dict["status"] = "degraded"
+    except Exception as e:
+        status_dict["ollama"] = f"groq error: {e}"
+        status_dict["status"] = "degraded"
+
     try:
         async with httpx.AsyncClient(timeout=3) as client:
             response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
             if response.status_code == 200:
                 models = [m["name"] for m in response.json().get("models", [])]
-                
-                # Check LLM
-                has_llm = any(settings.OLLAMA_MODEL in m for m in models)
-                status_dict["ollama"] = "ok" if has_llm else f"missing {settings.OLLAMA_MODEL}"
-                
-                # Check Embedding model
                 has_emb = any(settings.EMBEDDING_MODEL in m for m in models)
                 status_dict["embedding_model"] = "ok" if has_emb else f"missing {settings.EMBEDDING_MODEL}"
-                
-                if not has_llm or not has_emb:
+                if not has_emb:
                     status_dict["status"] = "degraded"
             else:
-                status_dict["ollama"] = "error"
+                status_dict["embedding_model"] = "error"
                 status_dict["status"] = "degraded"
     except Exception as e:
-        status_dict["ollama"] = "unreachable"
         status_dict["embedding_model"] = "unreachable"
         status_dict["status"] = "degraded"
 

@@ -304,9 +304,9 @@ A: Yes. MITS has a vibrant cultural calendar including:
 - **National Festivals:** Independence Day and Republic Day celebrated with full enthusiasm
 - **Commemorative Days:** Engineer's Day, Teacher's Day, Science Day marked with special events
 - **NSS and NCC Activities:** Social camps, blood donation drives, awareness programs
-
 **Q: What is the duration and venue of the Sankalp fest at MITS?**
 
 A: The Sankalp fest at MITS is typically held over 2–3 days on the MITS campus, Gola ka Mandir, Gwalior. The fest draws participants from colleges across MP and nearby states. Registrations open approximately 1 month before the event through the MITS website.
 
 ---
+

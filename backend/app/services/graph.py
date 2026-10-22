@@ -214,8 +214,9 @@ async def generate_node(state: ChatState) -> ChatState:
 
     state["answer"] = result["answer"]
     state["confidence"] = result.get("confidence", 0.5)
-    state["sources_used"] = result.get("sources_used", [])
-    state["model_used"] = result.get("model_used", settings.OLLAMA_MODEL)
+    # [OLLAMA — DISABLED] Originally: state["model_used"] = result.get("model_used", settings.OLLAMA_MODEL)
+    # [GROQ] Default to Groq model
+    state["model_used"] = result.get("model_used", getattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b"))
     
     # Store prompt debugging info
     from app.services.llm_service import build_rag_prompt, SYSTEM_PROMPT
