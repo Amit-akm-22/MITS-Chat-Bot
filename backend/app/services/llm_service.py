@@ -411,30 +411,25 @@ async def generate_response_stream(
     """
     Stream response tokens from Groq.
 
-    [SWITCHED FROM OLLAMA → GROQ]
-    Ollama streamed newline-delimited JSON objects from /api/generate where
-    each line had a "response" field with the next token. We had complex logic
-    to detect and strip the JSON envelope ({"answer":"..."}) around the text.
+    Strategy:
+    - Accumulate the FULL response from Groq (the LLM always returns JSON).
+    - Extract the "answer" field from the completed JSON.
+    - Stream the clean answer text word-by-word to the browser.
 
-    Groq uses the OpenAI streaming format: Server-Sent Events (SSE) where each
-    chunk is a ChatCompletionChunkChoice with a delta.content field.
-    We still detect and strip the JSON envelope so only clean answer text is
-    streamed to the browser.
+    WHY NOT token-by-token JSON parsing:
+    The LLM wraps its reply in {"answer": "...", "confidence": ...}.
+    Trying to detect the closing quote of the answer field token-by-token
+    misfires on ANY unescaped quote inside the answer text (markdown, dates,
+    quoted names, etc.) and cuts the response short, producing empty bubbles.
     """
     prompt = build_rag_prompt(question, context_chunks, memory_context)
     logger.debug(f"===== GENERATED LLM PROMPT =====\n{prompt}\n================================")
 
-    # ── [OLLAMA — DISABLED] Streaming payload & httpx.AsyncClient block ───────
-    # Ollama streaming used: POST {OLLAMA_BASE_URL}/api/generate with stream:True
-    # Each SSE line was a JSON object: {"response": "<token>", "done": false}
-    # The code below has been replaced with the Groq streaming equivalent.
-    # ─────────────────────────────────────────────────────────────────────────
-
-    # [GROQ] Use the fast model for streaming (escalation is slower, less useful for SSE UX)
+    # [GROQ] Use the fast model for streaming
     model = settings.GROQ_MODEL
 
     try:
-        # [GROQ] Open a streaming chat completion with Groq
+        # Step 1: Accumulate the full streamed response
         stream = await _groq_client.chat.completions.create(
             model=model,
             messages=[
@@ -444,62 +439,33 @@ async def generate_response_stream(
             temperature=0.15,
             max_tokens=768,
             top_p=0.85,
-            stream=True,   # Enable token-by-token streaming
+            stream=True,
         )
 
-        # Accumulate buffer to detect and strip the JSON envelope
-        buffer = ""
-        answer_started = False
-        answer_done = False
-
+        full_response = ""
         async for chunk in stream:
-            if answer_done:
-                break
             token = chunk.choices[0].delta.content or ""
-            if not token:
-                continue
+            full_response += token
 
-            buffer += token
+        # Step 2: Extract the clean answer from the JSON envelope
+        parsed = _parse_structured_output(full_response)
+        answer_text = parsed.get("answer", "").strip()
 
-            # Detect when we've entered the "answer" field value
-            if not answer_started:
-                answer_match = re.search(r'"answer"\s*:\s*"(.*)', buffer, re.DOTALL)
-                if answer_match:
-                    answer_started = True
-                    partial = answer_match.group(1)
-                    if partial:
-                        end_quote = re.search(r'(?<!\\)"', partial)
-                        if end_quote:
-                            clean = partial[:end_quote.start()]
-                            if clean:
-                                yield clean
-                            answer_done = True
-                            break
-                        else:
-                            yield partial
-                # If model outputs plain text with no JSON wrapper, stream it directly
-                elif not any(tok in buffer for tok in ['"answer"', '{"', '{ ']):
-                    if len(buffer) > 20:
-                        answer_started = True
-                        yield buffer
-                        buffer = ""
-            else:
-                # Inside the answer field — check if this token contains the closing unescaped quote
-                end_quote = re.search(r'(?<!\\)"', token)
-                if end_quote:
-                    # Closing quote found: only stream the text before the quote
-                    pre_quote = token[:end_quote.start()]
-                    if pre_quote:
-                        yield pre_quote
-                    answer_done = True
-                    break
-                else:
-                    yield token
+        # Fallback: if parsing failed, use the raw response
+        if not answer_text:
+            answer_text = full_response.strip()
 
-        # Fallback: if no structured JSON was ever detected, parse the buffer
-        if buffer and not answer_started:
-            parsed = _parse_structured_output(buffer)
-            yield parsed.get("answer", buffer)
+        logger.info(
+            f"Stream complete | model={model} | raw_len={len(full_response)} "
+            f"| answer_len={len(answer_text)}"
+        )
+
+        # Step 3: Stream the answer word-by-word so the UI still animates
+        words = answer_text.split(" ")
+        for i, word in enumerate(words):
+            # Add back the space between words (except before the first word)
+            token_to_yield = (" " if i > 0 else "") + word
+            yield token_to_yield
 
     except Exception as e:
         logger.error(f"Groq streaming error: {e}")
