@@ -1,31 +1,42 @@
 """
-Ollama Embedding Service — nomic-embed-text via Ollama API.
+Embedding Service — sentence-transformers (all-MiniLM-L6-v2, 384d).
 
-Replaces sentence-transformers with Ollama-served nomic-embed-text (768d).
-Benefits: single inference runtime (Ollama), better RAG quality, no Python model loading.
+On Render (no Ollama): uses sentence-transformers loaded locally.
+On college GPU server: Ollama is preferred; swap EMBEDDING_BACKEND=ollama.
+
+Model choice: all-MiniLM-L6-v2 (384d) is fast, lightweight, and good quality.
+NOTE: EMBEDDING_DIMENSION in config.py must match — set to 384.
 """
 
-import httpx
-import numpy as np
 import logging
-from typing import List, Optional
+import numpy as np
+from typing import List
+from functools import lru_cache
 
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
+# ── Lazy-load the model once (cached) ───────────────────────────────────────
+
+@lru_cache(maxsize=1)
+def _get_model():
+    """Load sentence-transformers model once and cache it in memory."""
+    from sentence_transformers import SentenceTransformer
+    model_name = getattr(settings, "ST_MODEL", "all-MiniLM-L6-v2")
+    logger.info(f"Loading sentence-transformers model: {model_name}")
+    model = SentenceTransformer(model_name)
+    logger.info(f"✅ Embedding model loaded: {model_name}")
+    return model
+
 
 async def generate_embedding(text: str) -> List[float]:
-    """Generate a single embedding via Ollama nomic-embed-text."""
+    """Generate a single embedding using sentence-transformers."""
     try:
-        async with httpx.AsyncClient(timeout=30) as client:
-            response = await client.post(
-                f"{settings.OLLAMA_BASE_URL}/api/embeddings",
-                json={"model": settings.EMBEDDING_MODEL, "prompt": text},
-            )
-            response.raise_for_status()
-            return response.json()["embedding"]
+        model = _get_model()
+        embedding = model.encode(text, normalize_embeddings=True)
+        return embedding.tolist()
     except Exception as e:
         logger.error(f"Embedding generation failed: {e}")
         raise
@@ -34,29 +45,23 @@ async def generate_embedding(text: str) -> List[float]:
 async def generate_embeddings_batch(texts: List[str]) -> np.ndarray:
     """
     Generate embeddings for a batch of texts.
-    Processes sequentially via Ollama (CPU-safe, avoids overload).
+    sentence-transformers handles batching internally (efficient).
     """
-    embeddings = []
-    for i, text in enumerate(texts):
-        try:
-            emb = await generate_embedding(text)
-            embeddings.append(emb)
-        except Exception as e:
-            logger.warning(f"Failed to embed chunk {i}: {e}")
-            # Zero vector fallback to maintain alignment
-            embeddings.append([0.0] * settings.EMBEDDING_DIMENSION)
-
-    return np.array(embeddings, dtype=np.float32)
+    try:
+        model = _get_model()
+        embeddings = model.encode(texts, normalize_embeddings=True, batch_size=32)
+        return np.array(embeddings, dtype=np.float32)
+    except Exception as e:
+        logger.error(f"Batch embedding failed: {e}")
+        # Fallback: zero vectors to maintain alignment
+        return np.zeros((len(texts), settings.EMBEDDING_DIMENSION), dtype=np.float32)
 
 
 async def check_embedding_model() -> bool:
-    """Verify nomic-embed-text is available in Ollama."""
+    """Check if the embedding model can be loaded."""
     try:
-        async with httpx.AsyncClient(timeout=10) as client:
-            response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
-            if response.status_code == 200:
-                models = [m["name"] for m in response.json().get("models", [])]
-                return any(settings.EMBEDDING_MODEL in m for m in models)
-    except Exception:
-        pass
-    return False
+        _get_model()
+        return True
+    except Exception as e:
+        logger.error(f"Embedding model check failed: {e}")
+        return False

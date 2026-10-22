@@ -19,15 +19,19 @@ const BACKEND_URL = process.env.BACKEND_URL || 'https://mits-chat-bot-backend.on
 
 async function handler(req: NextRequest, { params }: { params: Promise<{ path: string[] }> }) {
   const { path } = await params;
+  // The incoming URL is /api/chat/stream → path = ['chat', 'stream']
+  // Backend expects /api/chat/stream → prepend /api/
   const targetPath = '/api/' + path.join('/');
   
   // Forward query params
   const searchParams = req.nextUrl.searchParams.toString();
   const targetUrl = `${BACKEND_URL}${targetPath}${searchParams ? '?' + searchParams : ''}`;
 
-  // Build headers to forward (strip host)
-  const headers = new Headers(req.headers);
-  headers.delete('host');
+  // Build headers to forward (strip host to avoid SSL issues)
+  const headers = new Headers();
+  headers.set('content-type', req.headers.get('content-type') || 'application/json');
+  const auth = req.headers.get('authorization');
+  if (auth) headers.set('authorization', auth);
 
   const body = req.method !== 'GET' && req.method !== 'HEAD' ? req.body : null;
 

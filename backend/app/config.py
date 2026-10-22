@@ -64,8 +64,9 @@ class Settings(BaseSettings):
     GROQ_TIMEOUT: int = 30
 
     # ── Embeddings ───────────────────────────────────────
-    EMBEDDING_MODEL: str = "nomic-embed-text"
-    EMBEDDING_DIMENSION: int = 768
+    EMBEDDING_MODEL: str = "nomic-embed-text"   # used by Ollama (college GPU server)
+    ST_MODEL: str = "all-mpnet-base-v2"         # sentence-transformers model (768d, matches DB)
+    EMBEDDING_DIMENSION: int = 768              # must match Vector() in database.py
 
     # ── FAISS (legacy, kept for migration) ───────────────
     FAISS_INDEX_PATH: str = str(Path(__file__).parent.parent.parent / "data" / "faiss_index")
