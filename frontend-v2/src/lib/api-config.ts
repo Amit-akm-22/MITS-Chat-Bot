@@ -9,7 +9,7 @@ const IS_PRODUCTION = process.env.NODE_ENV === 'production';
 
 // The base URL defaults to the .env variable. 
 // Fallback to /api for production or http://localhost:8100/api for local dev.
-export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || (IS_PRODUCTION ? '/api' : 'http://localhost:8100/api');
+export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || (IS_PRODUCTION ? 'https://mits-chat-bot-backend.onrender.com/api' : 'http://localhost:8100/api');
 
 export const getApiUrl = (endpoint: string) => {
   // Ensure the endpoint starts with a slash
