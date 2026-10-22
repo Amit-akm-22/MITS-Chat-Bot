@@ -38,7 +38,7 @@ groq>=0.9.0
 crawl4ai==0.4.248
 playwright>=1.40.0    # Crawl4AI browser engine (run: playwright install chromium)
 trafilatura>=1.12.0
-PyMuPDF==1.24.0
+PyMuPDF==1.24.11
 
 # ── Semantic Chunking ───────────────────────────────
 llama-index-core>=0.11.0
