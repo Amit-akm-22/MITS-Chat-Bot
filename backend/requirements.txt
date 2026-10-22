@@ -2,7 +2,7 @@
 # MITS AI Chatbot v2.0 — Production Dependencies (Render)
 # ══════════════════════════════════════════════════════════
 # NOTE: Ingestion-only tools (crawl4ai, playwright, ragas,
-#       langfuse, celery) are removed — run those locally.
+#       langfuse) are removed — run those locally.
 # ══════════════════════════════════════════════════════════
 
 # ── Core Framework ───────────────────────────────────
@@ -44,8 +44,9 @@ trafilatura>=1.12.0
 # ── Knowledge Graph ──────────────────────────────────
 networkx==3.3
 
-# ── Caching (required by memory.py) ─────────────────
+# ── Caching + Task Queue (required by memory.py / celery_app.py) ──
 redis[hiredis]==5.1.0
+celery==5.4.0
 
 # ── Security ─────────────────────────────────────────
 PyJWT==2.9.0
