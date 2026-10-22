@@ -44,6 +44,9 @@ trafilatura>=1.12.0
 # ── Knowledge Graph ──────────────────────────────────
 networkx==3.3
 
+# ── Caching (required by memory.py) ─────────────────
+redis[hiredis]==5.1.0
+
 # ── Security ─────────────────────────────────────────
 PyJWT==2.9.0
 python-multipart==0.0.12
