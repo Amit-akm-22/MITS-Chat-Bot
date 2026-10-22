@@ -26,6 +26,7 @@ RUN mkdir -p /app/data/documents /app/data/faiss_index
 # Application code
 COPY . .
 
+ENV PORT=8100
 EXPOSE 8100
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8100", "--workers", "4"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8100} --workers ${WORKERS:-2}"]

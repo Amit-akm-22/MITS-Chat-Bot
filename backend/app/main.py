@@ -163,17 +163,23 @@ app = FastAPI(
 )
 
 # ── CORS ─────────────────────────────────────────────────
+default_origins = [
+    "https://chatbot.mitsgwalior.in",
+    "http://localhost:3000",
+    "http://localhost:3100",
+    "http://localhost:5173",
+]
+if settings.CORS_ORIGINS:
+    extra_origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()]
+    default_origins.extend(extra_origins)
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[
-        "https://chatbot.mitsgwalior.in",
-        "http://localhost:3000",
-        "http://localhost:3100",
-        "http://localhost:5173",
-    ],
+    allow_origins=default_origins,
+    allow_origin_regex=r"^https?://.*(\.vercel\.app|localhost(:\d+)?)$",
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept"],
+    allow_methods=["*"],
+    allow_headers=["*"],
     max_age=86400,
 )
 
