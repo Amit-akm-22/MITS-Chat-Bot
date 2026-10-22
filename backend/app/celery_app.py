@@ -24,6 +24,11 @@ celery_app.conf.update(
     task_track_started=True,
     worker_max_tasks_per_child=100,
     worker_prefetch_multiplier=1,
+    # ── Fail fast when no Redis broker is present (e.g. Render free tier) ──
+    # Without these settings Celery retries 20 times × 1s = 20s startup delay.
+    broker_connection_retry_on_startup=False,
+    broker_connection_max_retries=1,
+    result_backend_transport_options={"max_retries": 0},
 )
 
 # ── Scheduled jobs (requires `celery -A app.celery_app beat`) ──────────────
