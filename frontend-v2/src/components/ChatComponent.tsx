@@ -293,17 +293,51 @@ export function ChatComponent() {
   };
 
   function clean(raw: string): string {
-    if (!raw) return raw;
-    let s = raw.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+    if (!raw) return "";
+    let s = raw;
+
+    // 1. Remove think tags and markdown code fences
+    s = s.replace(/<think>[\s\S]*?<\/think>/gi, "");
     s = s.replace(/^```(?:json)?\s*/gm, "").replace(/```\s*$/gm, "").trim();
-    if (s.includes('"answer"') || s.startsWith("{")) {
-      const m = s.match(/"answer"\s*:\s*"([\s\S]*?)(?<!\\)"[\s,}]/);
-      if (m) return m[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').replace(/\\'/g, "'").trim();
-      const pm = s.match(/"answer"\s*:\s*"([\s\S]*)/);
-      if (pm) return pm[1].replace(/\\n/g, "\n").replace(/\\"/g, '"').trim();
-      if (s.startsWith("{") && !s.includes('"answer"')) return "";
+
+    // 2. Extract answer if JSON or partial JSON
+    if (s.includes('"answer"') || s.trim().startsWith("{")) {
+      try {
+        const parsed = JSON.parse(s);
+        if (parsed.answer) s = String(parsed.answer);
+      } catch {
+        const m = s.match(/"answer"\s*:\s*"([\s\S]*?)(?<!\\)"[\s,}]/);
+        if (m) {
+          s = m[1];
+        } else {
+          const pm = s.match(/"answer"\s*:\s*"([\s\S]*)/);
+          if (pm) s = pm[1];
+          else if (s.trim().startsWith("{") && !s.includes('"answer"')) return "";
+        }
+      }
     }
-    return s;
+
+    // 3. Unescape all escaped newlines (\n, \\n, \r\n, etc.) and escaped quotes
+    s = s.replace(/\\r\\n/g, "\n")
+         .replace(/\\n/g, "\n")
+         .replace(/\\\\n/g, "\n")
+         .replace(/\\\s*n/g, "\n")
+         .replace(/\\"/g, '"')
+         .replace(/\\'/g, "'");
+
+    // 4. Ensure structured formatting:
+    // Ensure bullet points start with a fresh line & proper list formatting
+    s = s.replace(/([^\n])\s*\n\s*-\s+/g, "$1\n- ");
+    s = s.replace(/([^\n\-])\n-\s+/g, "$1\n\n- ");
+
+    // Ensure double newline before headings and bold topic headers
+    s = s.replace(/([^\n])\s*\n\s*(#{1,4}\s+)/g, "$1\n\n$2");
+    s = s.replace(/([.?!:])\s*\n\s*(\*\*[^*]+:\*\*)/g, "$1\n\n$2");
+
+    // 5. Clean up excessive line breaks
+    s = s.replace(/\n{3,}/g, "\n\n");
+
+    return s.trim();
   }
 
   const hasMessages = messages.length > 0;
@@ -439,12 +473,20 @@ export function ChatComponent() {
                               <ReactMarkdown
                                 remarkPlugins={[remarkGfm]}
                                 components={{
+                                  p: ({ children }) => <p className="zen-md-p">{children}</p>,
+                                  h1: ({ children }) => <h1 className="zen-md-h1">{children}</h1>,
+                                  h2: ({ children }) => <h2 className="zen-md-h2">{children}</h2>,
+                                  h3: ({ children }) => <h3 className="zen-md-h3">{children}</h3>,
+                                  ul: ({ children }) => <ul className="zen-md-ul">{children}</ul>,
+                                  ol: ({ children }) => <ol className="zen-md-ol">{children}</ol>,
+                                  li: ({ children }) => <li className="zen-md-li">{children}</li>,
+                                  strong: ({ children }) => <strong className="zen-md-strong">{children}</strong>,
                                   table: ({ children }) => (
-                                    <div className="zen-table-wrap"><table>{children}</table></div>
+                                    <div className="zen-table-wrap my-3"><table>{children}</table></div>
                                   ),
                                 }}
                               >
-                                {(() => { try { return JSON.parse(msg.content).answer || msg.content; } catch { return msg.content; } })()}
+                                {clean(msg.content)}
                               </ReactMarkdown>
                             )
                             : msg.content

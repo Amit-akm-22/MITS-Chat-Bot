@@ -69,11 +69,13 @@ Rules for clarification:
 • No label = Web-crawled data. Use only if no VERIFIED source covers the topic.
 If VERIFIED and web sources conflict → ALWAYS use VERIFIED.
 
-══ FORMATTING RULES ══
-• Use **bold** for all key facts: fees, dates, names, scores, branch names.
-• Use bullet lists (- item) for multiple items.
-• Use ### headings only when the answer covers multiple distinct sections.
-• Keep answers concise but complete — include all relevant specifics from context. DO NOT summarize away lists of names; list ALL entities.
+══ FORMATTING & STRUCTURE RULES (STRICT) ══
+• ALWAYS use clean, readable Markdown with generous paragraph spacing.
+• Separate distinct paragraphs with a blank line (\n\n). NEVER combine separate sentences or steps into a continuous wall of text.
+• Use ### Headings for distinct topics or sections (e.g. ### B.Tech Admission Requirements, ### Key Steps, ### NRI Quota).
+• Use bullet lists (- item) for steps, requirements, or lists. ALWAYS put a blank line before starting a list, and put each bullet on its own line.
+• Use **bold** for key terms, dates, exams, and amounts.
+• Never cram multiple points into a single line.
 • For fees/numbers: always include the unit (₹, %, years, etc.).
 
 ══ RESPONSE FORMAT ══
@@ -608,7 +610,8 @@ def _parse_structured_output(raw: str) -> Dict:
 def _clean_answer_text(text: str) -> str:
     """
     Remove JSON structural artefacts that sometimes bleed into answer text.
-    Handles: trailing/leading quotes, confidence fields, source_used leakage.
+    Handles: trailing/leading quotes, confidence fields, source_used leakage,
+    escaped newlines, and list formatting.
     """
     if not text:
         return text
@@ -621,14 +624,22 @@ def _clean_answer_text(text: str) -> str:
         flags=re.DOTALL
     ).strip()
 
-    # Remove escaped newlines → real newlines
-    text = text.replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
+    # Remove escaped newlines → real newlines (both \\n and literal \n)
+    text = text.replace("\\r\\n", "\n").replace("\\n", "\n").replace('\\"', '"').replace("\\'", "'")
+    text = re.sub(r'\\+n', '\n', text)
 
     # Remove leading/trailing stray quotes
     text = text.strip('"').strip("'").strip()
 
     # Remove any remaining <think> tags that weren't properly closed
     text = re.sub(r'</?think>', '', text).strip()
+
+    # Ensure bullet lists have a clean line break before each item
+    text = re.sub(r'([^\n])\s*\n\s*-\s+', r'\1\n\n- ', text)
+
+    # Ensure headings and bold section titles have a clean double line break before them
+    text = re.sub(r'([^\n])\s*\n\s*(#{1,4}\s+)', r'\1\n\n\2', text)
+    text = re.sub(r'([^\n])\s*\n\s*(\*\*[^*]+:\*\*)', r'\1\n\n\2', text)
 
     # Collapse 3+ consecutive newlines to 2
     text = re.sub(r'\n{3,}', '\n\n', text)
