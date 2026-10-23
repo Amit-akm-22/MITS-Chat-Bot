@@ -1,14 +1,14 @@
 """
 System health checks.
-Validates connections to PostgreSQL, Redis, Groq, and Sentence-Transformers.
+Validates connections to PostgreSQL, Redis, Ollama, and Langfuse.
 """
 
 import time
-import asyncio
 import logging
 from fastapi import APIRouter, Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import text
+import httpx
 
 from app.config import get_settings
 from app.models.database import get_db
@@ -54,24 +54,27 @@ async def check_health(db: AsyncSession = Depends(get_db)):
     except Exception:
         status_dict["pgvector"] = "error"
 
-    # 3. Redis Check — optional, not critical (in-memory fallback is active)
+    # 3. Redis Check
     try:
         from app.services.memory import _get_redis
-        redis_client = await asyncio.wait_for(_get_redis(), timeout=2.0)
+        redis_client = await _get_redis()
         if redis_client:
-            await asyncio.wait_for(redis_client.ping(), timeout=2.0)
+            await redis_client.ping()
             status_dict["redis"] = "ok"
         else:
-            # Redis is optional — in-memory session fallback is active
-            status_dict["redis"] = "disconnected (in-memory fallback active)"
-    except Exception:
-        status_dict["redis"] = "disconnected (in-memory fallback active)"
-    # NOTE: Redis disconnected is NOT a degraded state — it's expected on Render free tier.
+            status_dict["redis"] = "disconnected"
+            status_dict["status"] = "degraded"
+    except Exception as e:
+        status_dict["redis"] = f"error: {e}"
+        status_dict["status"] = "degraded"
 
-    # 4. Groq LLM Check
+    # 4. LLM & Embeddings Check
+    # [OLLAMA — DISABLED FOR LLM GENERATION]
+    # Primary LLM generation is handled by Groq Cloud API.
+    # Ollama is still used to host nomic-embed-text for vector embeddings.
     try:
         from app.services.llm_service import check_ollama_health
-        groq_ok = await asyncio.wait_for(check_ollama_health(), timeout=8.0)
+        groq_ok = await check_ollama_health()
         status_dict["ollama"] = "ok (groq)" if groq_ok else "groq unreachable"
         if not groq_ok:
             status_dict["status"] = "degraded"
@@ -79,20 +82,20 @@ async def check_health(db: AsyncSession = Depends(get_db)):
         status_dict["ollama"] = f"groq error: {e}"
         status_dict["status"] = "degraded"
 
-    # 5. Embedding Model Check — sentence-transformers (not Ollama)
-    # On Render we use sentence-transformers/all-mpnet-base-v2 locally.
     try:
-        from app.services.embeddings import _get_model
-        # Check if already cached (instant)
-        cached = _get_model.cache_info().currsize > 0
-        if cached:
-            status_dict["embedding_model"] = f"ok ({settings.ST_MODEL})"
-        else:
-            # Model not yet loaded (still warming up in background) — not an error
-            status_dict["embedding_model"] = "loading (warmup in progress)"
+        async with httpx.AsyncClient(timeout=3) as client:
+            response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
+            if response.status_code == 200:
+                models = [m["name"] for m in response.json().get("models", [])]
+                has_emb = any(settings.EMBEDDING_MODEL in m for m in models)
+                status_dict["embedding_model"] = "ok" if has_emb else f"missing {settings.EMBEDDING_MODEL}"
+                if not has_emb:
+                    status_dict["status"] = "degraded"
+            else:
+                status_dict["embedding_model"] = "error"
+                status_dict["status"] = "degraded"
     except Exception as e:
-        status_dict["embedding_model"] = f"error: {e}"
+        status_dict["embedding_model"] = "unreachable"
         status_dict["status"] = "degraded"
 
     return HealthResponse(**status_dict)
-
