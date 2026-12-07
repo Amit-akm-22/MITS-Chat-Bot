@@ -30,6 +30,8 @@ class ChatRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=2000, description="User question about MITS")
     session_id: Optional[str] = Field(None, description="Session ID for conversation continuity")
     debug: bool = Field(False, description="Return the internal prompt for transparency/debugging")
+    student_email: Optional[str] = Field(None, description="Optional student email if logged in")
+
 
     @field_validator("question")
     @classmethod
@@ -47,6 +49,14 @@ class Citation(BaseModel):
     title: str
     url: Optional[str] = None
     relevance_score: Optional[float] = None
+    chunk_id: Optional[str] = None
+    filename: Optional[str] = None
+    chunk_text: Optional[str] = None
+    category: Optional[str] = None
+    source_type: Optional[str] = None
+    trust_score: Optional[float] = None
+    chunk_index: Optional[int] = None
+
 
 
 class ChatResponse(BaseModel):
@@ -121,6 +131,17 @@ class TokenResponse(BaseModel):
     token_type: str = "bearer"
 
 
+class GoogleVerifyRequest(BaseModel):
+    credential: str
+
+
+class GoogleAuthResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    user: Optional[Dict] = None
+
+
+
 class ReindexRequest(BaseModel):
     document_ids: Optional[List[str]] = None  # None = reindex all
 
@@ -163,10 +184,10 @@ class ChatLogInfo(BaseModel):
     id: str
     question: str
     answer: str
-    intent: str
-    confidence: float
-    response_time_ms: int
-    was_helpful: Optional[bool]
+    intent: Optional[str] = "general"
+    confidence: Optional[float] = 0.0
+    response_time_ms: Optional[int] = 0
+    was_helpful: Optional[bool] = None
     created_at: datetime
 
 

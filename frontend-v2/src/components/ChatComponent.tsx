@@ -4,7 +4,9 @@ import { useState, useRef, useEffect, useCallback } from "react";
 import {
   Send, User, Bot, Loader2, Command, MonitorIcon, Sparkles,
   Code, Mic, MicOff, Volume2, VolumeX, GraduationCap,
-  ChevronRight, Zap, BookOpen, BriefcaseBusiness, MessageSquare
+  ChevronRight, Zap, BookOpen, BriefcaseBusiness, MessageSquare,
+  Clock, Plus, ExternalLink, LogOut, Building2, ChevronDown, CheckCircle2,
+  ShieldCheck, AlertCircle, Link2, Unlink, FileText, X
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -13,6 +15,9 @@ import { getApiUrl } from "@/lib/api-config";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import * as React from "react";
+import { MitsPortalsModal } from "./MitsPortalsModal";
+import { StudentAuthModal, StudentUser } from "./StudentAuthModal";
+import { ChatHistoryDrawer, SavedConversation } from "./ChatHistoryDrawer";
 
 // ─── Auto-resize Textarea Hook ──────────────────────────────────────────────
 
@@ -51,17 +56,79 @@ function useAutoResizeTextarea({ minHeight, maxHeight }: UseAutoResizeTextareaPr
 
 // ─── Typing Indicator ───────────────────────────────────────────────────────
 
-function TypingDots() {
+// ─── Thinking / Loading Indicator ──────────────────────────────────────────
+
+function ThinkingIndicator() {
+  const [stage, setStage] = useState(0);
+
+  useEffect(() => {
+    const t1 = setTimeout(() => setStage(1), 1200);
+    const t2 = setTimeout(() => setStage(2), 2600);
+    return () => {
+      clearTimeout(t1);
+      clearTimeout(t2);
+    };
+  }, []);
+
+  const stages = [
+    "Thinking...",
+    "Retrieving verified information...",
+    "Formulating response...",
+  ];
+
   return (
-    <div className="flex items-center gap-1 py-1">
-      {[0, 1, 2].map((i) => (
+    <div className="flex flex-col gap-2.5 py-1 min-w-[200px] max-w-sm">
+      {/* Top Status Header with Glowing Sparkles */}
+      <div className="flex items-center gap-2">
+        <div className="relative flex items-center justify-center w-4 h-4">
+          <motion.div
+            className="absolute inset-0 rounded-full bg-violet-500/30 blur-sm"
+            animate={{ scale: [1, 1.4, 1], opacity: [0.4, 0.8, 0.4] }}
+            transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}
+          />
+          <motion.div
+            animate={{ rotate: 360 }}
+            transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
+          >
+            <Sparkles className="w-3.5 h-3.5 text-violet-400" />
+          </motion.div>
+        </div>
+
         <motion.span
-          key={i}
-          className="w-2 h-2 rounded-full bg-violet-400"
-          animate={{ opacity: [0.3, 1, 0.3], y: [0, -4, 0] }}
-          transition={{ duration: 1.1, repeat: Infinity, delay: i * 0.18, ease: "easeInOut" }}
-        />
-      ))}
+          key={stage}
+          initial={{ opacity: 0, y: 3 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.3 }}
+          className="text-xs font-medium bg-gradient-to-r from-violet-300 via-indigo-200 to-violet-400 bg-clip-text text-transparent"
+        >
+          {stages[stage]}
+        </motion.span>
+      </div>
+
+      {/* Shimmering Skeleton Waves */}
+      <div className="flex flex-col gap-1.5 w-full pt-0.5">
+        <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden relative">
+          <motion.div
+            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent"
+            animate={{ x: ["-100%", "100%"] }}
+            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut" }}
+          />
+        </div>
+        <div className="h-2 w-4/5 rounded-full bg-white/[0.04] overflow-hidden relative">
+          <motion.div
+            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/15 to-transparent"
+            animate={{ x: ["-100%", "100%"] }}
+            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut", delay: 0.2 }}
+          />
+        </div>
+        <div className="h-2 w-3/5 rounded-full bg-white/[0.03] overflow-hidden relative">
+          <motion.div
+            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/10 to-transparent"
+            animate={{ x: ["-100%", "100%"] }}
+            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut", delay: 0.4 }}
+          />
+        </div>
+      </div>
     </div>
   );
 }
@@ -97,17 +164,43 @@ interface CommandSuggestion {
 
 const QUICK_TOPICS = [
   { icon: <GraduationCap className="w-3.5 h-3.5" />, label: "Admissions", value: "What are the admission requirements for B.Tech at MITS?" },
+  { icon: <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />, label: "No-Dues Status", value: "What is my No-Dues application status?" },
+  { icon: <FileText className="w-3.5 h-3.5 text-amber-400" />, label: "NOC & Bonafide", value: "Has my NOC or Bonafide application been approved?" },
   { icon: <BriefcaseBusiness className="w-3.5 h-3.5" />, label: "Placements", value: "What are the placement statistics at MITS Gwalior?" },
-  { icon: <BookOpen className="w-3.5 h-3.5" />, label: "Courses", value: "What courses does MITS offer?" },
-  { icon: <Zap className="w-3.5 h-3.5" />, label: "Fee Structure", value: "What is the fee structure for B.Tech at MITS?" },
 ];
 
 // ─── Main Component ──────────────────────────────────────────────────────────
 
 export function ChatComponent() {
   const [messages, setMessages] = useState<Message[]>([]);
-  const [sessionId] = useState(() => generateUUID());
+  const [sessionId, setSessionId] = useState<string>(() => generateUUID());
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const footerBottomRef = useRef<HTMLDivElement>(null);
+  const abortControllerRef = useRef<AbortController | null>(null);
+
+  // Student auth & panels state
+  const [studentUser, setStudentUser] = useState<StudentUser | null>(null);
+  const [isAuthModalOpen, setIsAuthModalOpen] = useState(false);
+  const [isPortalsOpen, setIsPortalsOpen] = useState(false);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [isStudentMenuOpen, setIsStudentMenuOpen] = useState(false);
+  const [savedConversations, setSavedConversations] = useState<SavedConversation[]>([]);
+  const [mounted, setMounted] = useState(false);
+  const studentMenuRef = useRef<HTMLDivElement>(null);
+
+  // NbN integration state
+  const [nbnStatus, setNbnStatus] = useState<{
+    isLinked: boolean;
+    studentName?: string;
+    studentId?: string;
+    scopes?: string;
+  } | null>(null);
+  const [nbnLoading, setNbnLoading] = useState(false);
+  const [nbnNotification, setNbnNotification] = useState<{
+    type: "success" | "error" | "info";
+    message: string;
+  } | null>(null);
+  const handleSendRef = useRef<((overrideValue?: string | React.MouseEvent) => Promise<void>) | null>(null);
 
   const [value, setValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
@@ -122,6 +215,200 @@ export function ChatComponent() {
   const commandPaletteRef = useRef<HTMLDivElement>(null);
 
   const { textareaRef, adjustHeight } = useAutoResizeTextarea({ minHeight: 52, maxHeight: 180 });
+
+  // Initialize student user and saved conversations from localStorage
+  useEffect(() => {
+    setMounted(true);
+    try {
+      const savedUser = localStorage.getItem("mits_student_user");
+      if (savedUser) setStudentUser(JSON.parse(savedUser));
+      const savedChats = localStorage.getItem("mits_saved_conversations");
+      if (savedChats) setSavedConversations(JSON.parse(savedChats));
+    } catch (e) {
+      console.error("Failed to restore student session:", e);
+    }
+  }, []);
+
+  // Auto-save active conversation to localStorage
+  useEffect(() => {
+    if (!messages || messages.length === 0) return;
+    try {
+      const stored = localStorage.getItem("mits_saved_conversations");
+      const list: SavedConversation[] = stored ? JSON.parse(stored) : [];
+      const firstUserMsg = messages.find((m) => m.role === "user");
+      const title = firstUserMsg ? firstUserMsg.content.slice(0, 65) : "New Chat";
+      const existingIdx = list.findIndex((c) => c.id === sessionId);
+      const now = Date.now();
+      const updated: SavedConversation = {
+        id: sessionId,
+        title,
+        createdAt: existingIdx >= 0 ? list[existingIdx].createdAt : now,
+        updatedAt: now,
+        messages,
+        studentEmail: studentUser?.email,
+      };
+      if (existingIdx >= 0) {
+        list[existingIdx] = updated;
+      } else {
+        list.unshift(updated);
+      }
+      const trimmed = list.slice(0, 50);
+      localStorage.setItem("mits_saved_conversations", JSON.stringify(trimmed));
+      setSavedConversations(trimmed);
+    } catch (e) {
+      console.error("Auto-save error:", e);
+    }
+  }, [messages, sessionId, studentUser]);
+
+  // Close student menu on click outside
+  useEffect(() => {
+    const handleClickOutside = (e: MouseEvent) => {
+      if (studentMenuRef.current && !studentMenuRef.current.contains(e.target as Node)) {
+        setIsStudentMenuOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", handleClickOutside);
+    return () => document.removeEventListener("mousedown", handleClickOutside);
+  }, []);
+
+  // ── NbN Portal Integration Handlers ─────────────────────────────────────────
+
+  const fetchNbnStatus = useCallback(async () => {
+    try {
+      const token = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
+      const userStr = typeof window !== "undefined" ? localStorage.getItem("mits_student_user") : null;
+      const user = userStr ? JSON.parse(userStr) : null;
+      const email = user?.email;
+
+      if (!token && !email) {
+        setNbnStatus({ isLinked: false });
+        return;
+      }
+
+      const headers: Record<string, string> = {};
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+      const query = email ? `?student_email=${encodeURIComponent(email)}` : "";
+
+      const res = await fetch(getApiUrl(`/auth/nbn/status${query}`), { headers });
+      if (res.ok) {
+        const data = await res.json();
+        setNbnStatus({
+          isLinked: !!data.is_linked,
+          studentName: data.nbn_student_name,
+          studentId: data.nbn_student_id,
+          scopes: data.scopes,
+        });
+      } else {
+        setNbnStatus({ isLinked: false });
+      }
+    } catch (e) {
+      console.error("Failed to fetch NbN status:", e);
+      setNbnStatus({ isLinked: false });
+    }
+  }, []);
+
+  const handleConnectNbn = useCallback((pendingQuery?: string) => {
+    const token = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
+    const userStr = typeof window !== "undefined" ? localStorage.getItem("mits_student_user") : null;
+    const user = userStr ? JSON.parse(userStr) : null;
+    const email = user?.email;
+
+    if (!email && !token) {
+      setIsAuthModalOpen(true);
+      return;
+    }
+
+    const params = new URLSearchParams();
+    if (sessionId) params.append("session_id", sessionId);
+    if (email) params.append("student_email", email);
+    if (pendingQuery) params.append("pending_query", pendingQuery);
+
+    const authUrl = getApiUrl(`/auth/nbn/authorize?${params.toString()}`);
+    window.location.href = authUrl;
+  }, [sessionId]);
+
+  const handleDisconnectNbn = useCallback(async () => {
+    if (!confirm("Are you sure you want to disconnect your MITS NbN account from this chatbot?")) {
+      return;
+    }
+
+    setNbnLoading(true);
+    try {
+      const token = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
+      const userStr = typeof window !== "undefined" ? localStorage.getItem("mits_student_user") : null;
+      const user = userStr ? JSON.parse(userStr) : null;
+      const email = user?.email;
+
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (token) headers["Authorization"] = `Bearer ${token}`;
+
+      const res = await fetch(getApiUrl("/auth/nbn/disconnect"), {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ student_email: email }),
+      });
+
+      if (res.ok) {
+        setNbnStatus({ isLinked: false });
+        setNbnNotification({
+          type: "info",
+          message: "MITS NbN Portal disconnected successfully.",
+        });
+        setTimeout(() => setNbnNotification(null), 5000);
+      } else {
+        const err = await res.json().catch(() => ({}));
+        alert(err.detail || "Failed to disconnect NbN account");
+      }
+    } catch (e) {
+      console.error("Disconnect error:", e);
+      alert("An error occurred while disconnecting NbN.");
+    } finally {
+      setNbnLoading(false);
+    }
+  }, []);
+
+  // Update NbN status when student user logs in or changes
+  useEffect(() => {
+    if (studentUser) {
+      fetchNbnStatus();
+    } else {
+      setNbnStatus(null);
+    }
+  }, [studentUser, fetchNbnStatus]);
+
+  // Handle OAuth redirect return params (?nbn_linked=true, ?resume_query=..., ?nbn_error=...)
+  useEffect(() => {
+    if (typeof window !== "undefined") {
+      const searchParams = new URLSearchParams(window.location.search);
+      const nbnLinked = searchParams.get("nbn_linked");
+      const nbnError = searchParams.get("nbn_error");
+      const resumeQuery = searchParams.get("resume_query");
+
+      if (nbnLinked === "true") {
+        setNbnNotification({
+          type: "success",
+          message: "🎉 MITS NbN Portal successfully connected! You can now ask about your No-Dues, NOC, and Bonafide status in real time.",
+        });
+        fetchNbnStatus();
+        const cleanUrl = window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
+
+        if (resumeQuery) {
+          setTimeout(() => {
+            handleSendRef.current?.(resumeQuery);
+          }, 700);
+        }
+      } else if (nbnError) {
+        setNbnNotification({
+          type: "error",
+          message: `Failed to link MITS NbN account: ${decodeURIComponent(nbnError)}`,
+        });
+        const cleanUrl = window.location.pathname;
+        window.history.replaceState({}, document.title, cleanUrl);
+        setTimeout(() => setNbnNotification(null), 8000);
+      }
+    }
+  }, [fetchNbnStatus]);
 
   // Speech setup
   useEffect(() => {
@@ -179,7 +466,48 @@ export function ChatComponent() {
     { icon: <Sparkles className="w-4 h-4" />, label: "Placements", description: "Ask about placements", prefix: "/placements" },
   ];
 
-  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+  const isAnyStreaming = messages.some((m) => m.isStreaming);
+  const scrollRafRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!isTyping) return;
+    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+
+    scrollRafRef.current = requestAnimationFrame(() => {
+      scrollRafRef.current = null;
+      footerBottomRef.current?.scrollIntoView({
+        behavior: isAnyStreaming ? "auto" : "smooth",
+        block: "end",
+      });
+    });
+
+    return () => {
+      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
+    };
+  }, [messages, isAnyStreaming, isTyping]);
+
+  // When chatbot is thinking, automatically scroll so the footer is in view
+  useEffect(() => {
+    if (isTyping) {
+      const t1 = setTimeout(() => {
+        footerBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      }, 50);
+      const t2 = setTimeout(() => {
+        footerBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
+      }, 250);
+      return () => {
+        clearTimeout(t1);
+        clearTimeout(t2);
+      };
+    }
+  }, [isTyping]);
+
+  // Abort ongoing response when component unmounts
+  useEffect(() => {
+    return () => {
+      abortControllerRef.current?.abort();
+    };
+  }, []);
 
   useEffect(() => {
     if (value.startsWith("/") && !value.includes(" ")) {
@@ -213,15 +541,84 @@ export function ChatComponent() {
       else if (e.key === "ArrowUp") { e.preventDefault(); setActiveSuggestion((p) => (p > 0 ? p - 1 : commandSuggestions.length - 1)); }
       else if (e.key === "Tab" || e.key === "Enter") { e.preventDefault(); if (activeSuggestion >= 0) selectCommand(activeSuggestion); }
       else if (e.key === "Escape") { e.preventDefault(); setShowCommandPalette(false); }
+    } else if (e.key === "Escape" && isTyping) {
+      e.preventDefault();
+      handleStop();
     } else if (e.key === "Enter" && !e.shiftKey) {
       e.preventDefault();
       if (value.trim()) handleSend();
     }
   };
 
+  // ── Conversation Handlers ──
+  const handleStartNewChat = () => {
+    setSessionId(generateUUID());
+    setMessages([]);
+    setValue("");
+    setIsHistoryOpen(false);
+  };
+
+  const handleSelectConversation = (conv: SavedConversation) => {
+    setSessionId(conv.id);
+    setMessages(conv.messages as Message[]);
+    setIsHistoryOpen(false);
+  };
+
+  const handleDeleteConversation = (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const next = savedConversations.filter((c) => c.id !== id);
+    setSavedConversations(next);
+    localStorage.setItem("mits_saved_conversations", JSON.stringify(next));
+    if (sessionId === id) {
+      handleStartNewChat();
+    }
+  };
+
+  const handleClearAllHistory = () => {
+    if (confirm("Are you sure you want to clear your conversation history?")) {
+      setSavedConversations([]);
+      localStorage.removeItem("mits_saved_conversations");
+      handleStartNewChat();
+    }
+  };
+
+  const handleStudentLogout = () => {
+    localStorage.removeItem("mits_student_user");
+    localStorage.removeItem("mits_student_token");
+    setStudentUser(null);
+    setNbnStatus(null);
+    setIsStudentMenuOpen(false);
+  };
+
+  const handleStop = () => {
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+    }
+    setIsTyping(false);
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.isStreaming) {
+          return {
+            ...m,
+            content: m.content.trim() ? m.content : "*(Response stopped)*",
+            isStreaming: false,
+          };
+        }
+        return m;
+      })
+    );
+  };
+
   const handleSend = async (overrideValue?: string | React.MouseEvent) => {
     const text = typeof overrideValue === "string" ? overrideValue : value;
     if (!text.trim() || isTyping) return;
+
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+    }
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
 
     const userMsg: Message = { id: generateUUID(), role: "user", content: text };
     setMessages((p) => [...p, userMsg]);
@@ -234,10 +631,19 @@ export function ChatComponent() {
     setMessages((p) => [...p, { id: botId, role: "bot", content: "", isStreaming: true, question: text }]);
 
     try {
+      const studentToken = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (studentToken) headers["Authorization"] = `Bearer ${studentToken}`;
+
       const res = await fetch(getApiUrl("/chat/stream"), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: text, session_id: sessionId }),
+        headers,
+        signal: controller.signal,
+        body: JSON.stringify({
+          question: text,
+          session_id: sessionId,
+          student_email: studentUser?.email || undefined,
+        }),
       });
 
       if (!res.body) throw new Error("No body");
@@ -245,42 +651,74 @@ export function ChatComponent() {
       const decoder = new TextDecoder();
       let full = "";
 
+      let renderScheduled = false;
+      let lastRenderTime = 0;
+
+      const scheduleUpdate = (force = false) => {
+        const now = performance.now();
+        // Throttle UI re-renders to ~35ms so the browser event loop runs smoothly at 60fps
+        if (force || now - lastRenderTime >= 35) {
+          lastRenderTime = now;
+          renderScheduled = false;
+          const currentText = clean(full);
+          setMessages((p) => p.map((m) => (m.id === botId ? { ...m, content: currentText } : m)));
+        } else if (!renderScheduled) {
+          renderScheduled = true;
+          requestAnimationFrame(() => {
+            renderScheduled = false;
+            scheduleUpdate(true);
+          });
+        }
+      };
+
       while (true) {
+        if (controller.signal.aborted) {
+          reader.cancel().catch(() => {});
+          break;
+        }
         const { done, value: chunk } = await reader.read();
         if (done) break;
-        for (const line of decoder.decode(chunk, { stream: true }).split("\n")) {
+        const decoded = decoder.decode(chunk, { stream: true });
+        for (const line of decoded.split("\n")) {
           if (!line.startsWith("data: ")) continue;
           const data = line.slice(6);
           if (data.trim() === "[DONE]") {
-            const c = clean(full);
-            if (c !== full) { full = c; setMessages((p) => p.map((m) => (m.id === botId ? { ...m, content: full } : m))); }
             if (speechSynthesisActive) speakText(clean(full));
             continue;
           }
           const token = data.replace(/\\n/g, "\n");
           full += token;
-          setMessages((p) => p.map((m) => (m.id === botId ? { ...m, content: clean(full) } : m)));
         }
+        scheduleUpdate();
       }
 
-      let finalContent = full;
-      let followups: string[] = [];
-      try {
-        const parsed = JSON.parse(full);
-        if (parsed.answer) finalContent = parsed.answer;
-        if (Array.isArray(parsed.suggested_followups)) followups = parsed.suggested_followups;
-      } catch {
-        finalContent = clean(full);
-      }
+      if (!controller.signal.aborted) {
+        // Flush final update
+        scheduleUpdate(true);
 
-      setMessages((p) =>
-        p.map((m) =>
-          m.id === botId
-            ? { ...m, content: finalContent || full, isStreaming: false, suggested_followups: followups.length ? followups : undefined }
-            : m
-        )
-      );
-    } catch (err) {
+        let finalContent = full;
+        let followups: string[] = [];
+        try {
+          const parsed = JSON.parse(full);
+          if (parsed.answer) finalContent = parsed.answer;
+          if (Array.isArray(parsed.suggested_followups)) followups = parsed.suggested_followups;
+        } catch {
+          finalContent = clean(full);
+        }
+
+        setMessages((p) =>
+          p.map((m) =>
+            m.id === botId
+              ? { ...m, content: finalContent || full, isStreaming: false, suggested_followups: followups.length ? followups : undefined }
+              : m
+          )
+        );
+      }
+    } catch (err: any) {
+      if (err?.name === "AbortError" || controller.signal.aborted) {
+        // Stopped intentionally by user
+        return;
+      }
       console.error(err);
       setMessages((p) =>
         p.map((m) =>
@@ -288,9 +726,16 @@ export function ChatComponent() {
         )
       );
     } finally {
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
       setIsTyping(false);
     }
   };
+
+  useEffect(() => {
+    handleSendRef.current = handleSend;
+  });
 
   function clean(raw: string): string {
     if (!raw) return "";
@@ -325,16 +770,10 @@ export function ChatComponent() {
          .replace(/\\"/g, '"')
          .replace(/\\'/g, "'");
 
-    // 4. Ensure structured formatting:
-    // Ensure bullet points start with a fresh line & proper list formatting
-    s = s.replace(/([^\n])\s*\n\s*-\s+/g, "$1\n- ");
-    s = s.replace(/([^\n\-])\n-\s+/g, "$1\n\n- ");
+    // 4. Convert any raw <br> or <br/> tags into clean spaces/newlines so literal tags don't show in tables
+    s = s.replace(/<br\s*\/?>/gi, " ");
 
-    // Ensure double newline before headings and bold topic headers
-    s = s.replace(/([^\n])\s*\n\s*(#{1,4}\s+)/g, "$1\n\n$2");
-    s = s.replace(/([.?!:])\s*\n\s*(\*\*[^*]+:\*\*)/g, "$1\n\n$2");
-
-    // 5. Clean up excessive line breaks
+    // 5. Clean up excessive line breaks without breaking markdown table structures
     s = s.replace(/\n{3,}/g, "\n\n");
 
     return s.trim();
@@ -355,7 +794,12 @@ export function ChatComponent() {
       {/* ── Header ── */}
       <header className="zen-header">
         <div className="zen-header-inner">
-          <div className="zen-logo-group">
+          {/* Logo Group */}
+          <div
+            className="zen-logo-group"
+            onClick={handleStartNewChat}
+            title="Start new chat with MITS AI Copilot"
+          >
             <div className="zen-logo-icon">
               <Sparkles className="w-4 h-4 text-violet-300" />
             </div>
@@ -364,15 +808,243 @@ export function ChatComponent() {
               <span className="zen-logo-sub">Chat Bot</span>
             </div>
           </div>
-          <div className="zen-header-badge">
-            <span className="zen-badge-dot" />
-            <span>Online</span>
+
+          {/* Header Action Controls */}
+          <div className="zen-header-actions">
+            {/* Status indicator */}
+            <div className="zen-header-badge hidden sm:flex">
+              <span className="zen-badge-dot" />
+              <span>Online</span>
+            </div>
+
+            {/* New Chat Button */}
+            <button
+              type="button"
+              onClick={handleStartNewChat}
+              className="zen-header-btn"
+              title="Start a new conversation"
+            >
+              <Plus className="w-3.5 h-3.5 text-violet-400" />
+              <span className="hidden sm:inline">New Chat</span>
+            </button>
+
+            {/* MITS Portals Button */}
+            <button
+              type="button"
+              onClick={() => setIsPortalsOpen(true)}
+              className="zen-header-btn"
+              title="Official MITS Platforms (IMS, Moodle, Exam, Placements)"
+            >
+              <Building2 className="w-3.5 h-3.5 text-violet-400" />
+              <span>MITS Portals</span>
+              <ExternalLink className="w-3 h-3 opacity-60 ml-0.5" />
+            </button>
+
+            {/* History Button */}
+            <button
+              type="button"
+              onClick={() => setIsHistoryOpen(true)}
+              className={cn("zen-header-btn", isHistoryOpen && "zen-header-btn--active")}
+              title="Saved conversation history"
+            >
+              <Clock className="w-3.5 h-3.5 text-violet-400" />
+              <span>History</span>
+              {savedConversations.length > 0 && (
+                <span className="ml-0.5 px-1.5 py-0.2 rounded-full bg-violet-500/30 text-violet-200 text-[10px] font-bold">
+                  {savedConversations.length}
+                </span>
+              )}
+            </button>
+
+            {/* Student Auth Profile or Sign-In Trigger */}
+            {studentUser ? (
+              <div className="relative" ref={studentMenuRef}>
+                <button
+                  type="button"
+                  onClick={() => setIsStudentMenuOpen((p) => !p)}
+                  className="zen-student-pill"
+                  title={`Signed in as ${studentUser.name}`}
+                >
+                  {studentUser.picture ? (
+                    <img
+                      src={studentUser.picture}
+                      alt={studentUser.name}
+                      className="w-5 h-5 rounded-full object-cover border border-violet-400/50"
+                    />
+                  ) : (
+                    <div className="w-5 h-5 rounded-full bg-violet-500/30 text-[10px] font-bold flex items-center justify-center text-violet-200">
+                      {studentUser.name?.charAt(0).toUpperCase() || "S"}
+                    </div>
+                  )}
+                  <span className="max-w-[70px] sm:max-w-[110px] truncate text-xs font-semibold">
+                    {studentUser.name?.split(" ")[0]}
+                  </span>
+                  <ChevronDown className="w-3 h-3 text-white/50" />
+                </button>
+
+                {/* Dropdown Menu */}
+                <AnimatePresence>
+                  {isStudentMenuOpen && (
+                    <motion.div
+                      className="absolute right-0 mt-2 w-64 rounded-xl bg-[#0e0f1a] border border-white/10 shadow-2xl p-2 z-50 text-xs text-white"
+                      initial={{ opacity: 0, y: 8, scale: 0.95 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 8, scale: 0.95 }}
+                      transition={{ duration: 0.15 }}
+                    >
+                      <div className="p-2 border-b border-white/10 mb-1">
+                        <div className="font-semibold text-white flex items-center gap-1.5 truncate">
+                          <span className="truncate">{studentUser.name}</span>
+                          {studentUser.is_mits_student ? (
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-violet-500/30 text-violet-200 border border-violet-400/30 shrink-0">
+                              MITS Student
+                            </span>
+                          ) : (
+                            <span className="text-[9px] px-1.5 py-0.2 rounded bg-white/10 text-white/70 border border-white/10 shrink-0">
+                              Student
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-white/40 truncate">{studentUser.email}</div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsHistoryOpen(true);
+                          setIsStudentMenuOpen(false);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-white/80 hover:text-white transition-colors"
+                      >
+                        <Clock className="w-3.5 h-3.5 text-violet-400" />
+                        <span>My Saved Chats ({savedConversations.length})</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsPortalsOpen(true);
+                          setIsStudentMenuOpen(false);
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-white/[0.06] text-white/80 hover:text-white transition-colors"
+                      >
+                        <Building2 className="w-3.5 h-3.5 text-violet-400" />
+                        <span>MITS Official Platforms</span>
+                        <ExternalLink className="w-3 h-3 ml-auto opacity-50" />
+                      </button>
+
+                      {/* ── MITS NbN Portal Status & Management ── */}
+                      <div className="mt-1 mb-2 p-2.5 rounded-lg bg-white/[0.03] border border-white/10">
+                        <div className="flex items-center justify-between">
+                          <div className="flex items-center gap-1.5 font-semibold text-white">
+                            <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                            <span>MITS NbN Portal</span>
+                          </div>
+                          {nbnStatus?.isLinked ? (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 font-semibold flex items-center gap-1">
+                              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                              Linked
+                            </span>
+                          ) : (
+                            <span className="text-[9px] px-1.5 py-0.5 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/30 font-medium">
+                              Not Linked
+                            </span>
+                          )}
+                        </div>
+                        <p className="text-[10px] text-white/50 mt-1">
+                          {nbnStatus?.isLinked
+                            ? "Connected via OAuth 2.0 PKCE. Live clearance data active."
+                            : "Connect via OAuth 2.0 PKCE to query live No-Dues, NOC & Bonafide."}
+                        </p>
+                        <div className="mt-2">
+                          {nbnStatus?.isLinked ? (
+                            <button
+                              type="button"
+                              disabled={nbnLoading}
+                              onClick={handleDisconnectNbn}
+                              className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-rose-500/10 hover:bg-rose-500/20 text-rose-300 border border-rose-500/30 text-[11px] font-medium transition-colors cursor-pointer"
+                            >
+                              {nbnLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Unlink className="w-3 h-3" />}
+                              <span>Disconnect NbN Portal</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setIsStudentMenuOpen(false);
+                                handleConnectNbn();
+                              }}
+                              className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-medium text-[11px] shadow-sm transition-colors cursor-pointer"
+                            >
+                              <Link2 className="w-3 h-3" />
+                              <span>Connect NbN Portal</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+
+                      <div className="my-1 border-t border-white/10" />
+
+                      <button
+                        type="button"
+                        onClick={handleStudentLogout}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg hover:bg-rose-500/10 text-rose-300 hover:text-rose-200 transition-colors"
+                      >
+                        <LogOut className="w-3.5 h-3.5 text-rose-400" />
+                        <span>Sign Out</span>
+                      </button>
+                    </motion.div>
+                  )}
+                </AnimatePresence>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setIsAuthModalOpen(true)}
+                className="zen-header-signin-btn"
+                title="Student login to save chat history & access platforms"
+              >
+                <GraduationCap className="w-3.5 h-3.5" />
+                <span>Student Sign In</span>
+              </button>
+            )}
           </div>
         </div>
       </header>
 
       {/* ── Main ── */}
       <main className="zen-main">
+
+        {/* ── Notification Toast for NbN Linking ── */}
+        <AnimatePresence>
+          {nbnNotification && (
+            <motion.div
+              initial={{ opacity: 0, y: -10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -10 }}
+              className={cn(
+                "mx-4 mt-2 mb-2 px-4 py-2.5 rounded-xl border flex items-center justify-between text-xs font-medium shadow-xl z-20",
+                nbnNotification.type === "success" && "bg-emerald-950/80 border-emerald-500/50 text-emerald-200",
+                nbnNotification.type === "error" && "bg-rose-950/80 border-rose-500/50 text-rose-200",
+                nbnNotification.type === "info" && "bg-violet-950/80 border-violet-500/50 text-violet-200"
+              )}
+            >
+              <div className="flex items-center gap-2.5">
+                {nbnNotification.type === "success" && <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0" />}
+                {nbnNotification.type === "error" && <AlertCircle className="w-4 h-4 text-rose-400 shrink-0" />}
+                {nbnNotification.type === "info" && <ShieldCheck className="w-4 h-4 text-violet-400 shrink-0" />}
+                <span>{nbnNotification.message}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setNbnNotification(null)}
+                className="p-1 rounded-md hover:bg-white/10 transition-colors ml-2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5 opacity-60 hover:opacity-100" />
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         {/* ── Messages ── */}
         <div className="zen-messages-wrap">
@@ -414,12 +1086,14 @@ export function ChatComponent() {
                   </motion.p>
                 </div>
 
+
+
                 {/* Quick topic pills */}
                 <motion.div
                   className="zen-topics"
                   initial={{ opacity: 0, y: 12 }}
                   animate={{ opacity: 1, y: 0 }}
-                  transition={{ delay: 0.42 }}
+                  transition={{ delay: 0.44 }}
                 >
                   {QUICK_TOPICS.map((t, i) => (
                     <motion.button
@@ -428,7 +1102,7 @@ export function ChatComponent() {
                       onClick={() => handleSend(t.value)}
                       initial={{ opacity: 0, y: 8 }}
                       animate={{ opacity: 1, y: 0 }}
-                      transition={{ delay: 0.45 + i * 0.07 }}
+                      transition={{ delay: 0.46 + i * 0.06 }}
                       whileHover={{ scale: 1.03 }}
                       whileTap={{ scale: 0.97 }}
                     >
@@ -438,6 +1112,8 @@ export function ChatComponent() {
                     </motion.button>
                   ))}
                 </motion.div>
+
+
               </motion.div>
             ) : (
               <motion.div
@@ -457,17 +1133,26 @@ export function ChatComponent() {
                   >
                     {/* Avatar */}
                     <div className={cn("zen-avatar", msg.role === "user" ? "zen-avatar--user" : "zen-avatar--bot")}>
-                      {msg.role === "user"
-                        ? <User className="w-4 h-4" />
-                        : <Sparkles className="w-4 h-4 text-violet-300" />
-                      }
+                      {msg.role === "user" ? (
+                        studentUser?.picture ? (
+                          <img
+                            src={studentUser.picture}
+                            alt="Student"
+                            className="w-full h-full rounded-full object-cover"
+                          />
+                        ) : (
+                          <User className="w-4 h-4" />
+                        )
+                      ) : (
+                        <Sparkles className="w-4 h-4 text-violet-300" />
+                      )}
                     </div>
 
                     {/* Bubble + extras */}
                     <div className={cn("zen-bubble-col", msg.role === "user" ? "items-end" : "items-start")}>
                       <div className={cn("zen-bubble", msg.role === "user" ? "zen-bubble--user" : "zen-bubble--bot")}>
                         {msg.isStreaming && !msg.content
-                          ? <TypingDots />
+                          ? <ThinkingIndicator />
                           : msg.role === "bot"
                             ? (
                               <ReactMarkdown
@@ -484,6 +1169,37 @@ export function ChatComponent() {
                                   table: ({ children }) => (
                                     <div className="zen-table-wrap my-3"><table>{children}</table></div>
                                   ),
+                                  a: ({ href, children }) => {
+                                    const hrefStr = href || "";
+                                    const textStr = String(children || "").toLowerCase();
+                                    const isNbNConnect =
+                                      hrefStr.includes("/auth/nbn/authorize") ||
+                                      hrefStr.includes("nbn.mitsgwalior.in") ||
+                                      textStr.includes("connect mits nbn");
+                                    if (isNbNConnect) {
+                                      return (
+                                        <a
+                                          href={href}
+                                          className="inline-flex items-center gap-2 px-3.5 py-2 my-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-lg shadow-violet-500/25 border border-violet-400/30 transition-all transform hover:-translate-y-0.5 active:translate-y-0 no-underline cursor-pointer"
+                                        >
+                                          <ShieldCheck className="w-4 h-4 text-emerald-300" />
+                                          <span>{children}</span>
+                                          <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+                                        </a>
+                                      );
+                                    }
+                                    return (
+                                      <a
+                                        href={href}
+                                        target="_blank"
+                                        rel="noopener noreferrer"
+                                        className="text-violet-400 hover:text-violet-300 underline underline-offset-2 inline-flex items-center gap-0.5 font-medium"
+                                      >
+                                        {children}
+                                        <ExternalLink className="w-3 h-3 opacity-60 inline ml-0.5" />
+                                      </a>
+                                    );
+                                  },
                                 }}
                               >
                                 {clean(msg.content)}
@@ -535,7 +1251,7 @@ export function ChatComponent() {
         </div>
 
         {/* ── Input Bar ── */}
-        <div className="zen-input-outer">
+        <div className={cn("zen-input-outer", isTyping ? "zen-input-outer--typing" : "zen-input-outer--idle")}>
           <motion.div
             className={cn("zen-input-card", inputFocused && "zen-input-card--focused")}
             initial={{ y: 16, opacity: 0 }}
@@ -580,7 +1296,7 @@ export function ChatComponent() {
                 onKeyDown={handleKeyDown}
                 onFocus={() => setInputFocused(true)}
                 onBlur={() => setInputFocused(false)}
-                placeholder="Ask about MITS admissions, placements, or courses…"
+                placeholder="Ask about MITS admissions, placements, or courses… (no login required)"
                 className="zen-textarea"
                 style={{ overflow: "hidden" }}
                 rows={1}
@@ -653,8 +1369,36 @@ export function ChatComponent() {
               Made by Amit Manmode
             </a>
           </div>
+          <div ref={footerBottomRef} />
         </div>
       </main>
+
+      {/* ── Modals & Drawers ── */}
+      <MitsPortalsModal
+        isOpen={isPortalsOpen}
+        onClose={() => setIsPortalsOpen(false)}
+      />
+
+      <StudentAuthModal
+        isOpen={isAuthModalOpen}
+        onClose={() => setIsAuthModalOpen(false)}
+        onLoginSuccess={(user) => {
+          setStudentUser(user);
+        }}
+      />
+
+      <ChatHistoryDrawer
+        isOpen={isHistoryOpen}
+        onClose={() => setIsHistoryOpen(false)}
+        activeSessionId={sessionId}
+        studentUser={studentUser}
+        savedConversations={savedConversations}
+        onSelectConversation={handleSelectConversation}
+        onNewChat={handleStartNewChat}
+        onDeleteConversation={handleDeleteConversation}
+        onClearAll={handleClearAllHistory}
+        onOpenAuth={() => setIsAuthModalOpen(true)}
+      />
     </div>
   );
 }

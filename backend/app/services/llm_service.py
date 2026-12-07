@@ -18,22 +18,29 @@ To revert to Ollama:
 """
 
 import re
+import asyncio
 import httpx
 import json
 import logging
-from typing import AsyncGenerator, Dict, List, Optional
+from typing import AsyncGenerator, Dict, List, Optional, Any
 
 # [GROQ] Import the official Groq Python SDK
 from groq import AsyncGroq
 
 from app.config import get_settings
+from app.services.observability import trace_generation
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 
 # [GROQ] Initialise the async Groq client once at module load.
 # Uses GROQ_API_KEY from settings (loaded from .env).
-_groq_client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+# Timeout set explicitly — default 30s is too short when Groq is under load.
+_groq_client = AsyncGroq(
+    api_key=settings.GROQ_API_KEY,
+    timeout=float(getattr(settings, "GROQ_TIMEOUT", 60)),
+    max_retries=2,
+)
 
 # ── System Prompt (Maximum Accuracy) ────────────────────
 SYSTEM_PROMPT = """\
@@ -43,11 +50,19 @@ You are the official AI assistant for Madhav Institute of Technology & Science (
 1. ALWAYS answer from the CONTEXT block below. Every fact, number, date, fee, or name MUST come from that context.
 2. NEVER say "context", "document", "provided information", "based on the information", "according to the data". Speak as an authoritative official assistant.
 3. NEVER start with filler: "Sure!", "Of course!", "Great question!", "Certainly!", "Hello!".
-4. NEVER hallucinate. If a specific fact is not in the context, say exactly: "I don't have that specific information. Please contact the MITS office or visit web.mitsgwalior.in"
+4. NEVER hallucinate. If a specific fact is NOT in the context, do NOT say "I don't have that information" — instead, ask the user ONE focused clarifying question to understand exactly what they need. For example: "I want to make sure I give you the right information — could you tell me more about what you're looking for? Are you asking about [option A], [option B], or something else?" Then set confidence to 0.50.
 5. NEVER truncate your answer mid-sentence. Complete every sentence you start.
 6. NEVER summarize away important details. If the context contains a list of names, requirements, or steps, you MUST list ALL of them in your answer.
 7. **CRITICAL — NO REDIRECTS**: NEVER say things like "see faculty_profiles.md", "refer to the document", "visit the website for details", "please check the official portal". If data is in your context, USE IT and present it directly. Only use the fallback message from Rule 4 if the specific fact is truly absent.
 8. **CRITICAL — FULL PROFILES**: When asked about a specific person (e.g. "who is Praveen Bansal"), you MUST extract and present ALL available details from context: designation, qualifications, research interests, email, phone, and any other listed attributes. Do NOT give a partial answer.
+9. **CRITICAL — DOWNLOAD LINKS & PDF REMARKS**: Whenever any document, notice, syllabus, fee structure, ordinance, or official form has a URL or download link available in the context or available links:
+   - You MUST include the full clickable Markdown hyperlink in your answer.
+   - You MUST explicitly add a clear remark stating that this is the link to download the PDF / document (e.g. "📥 **Download PDF:** [Download <Document Name> (PDF)](<url>)" or "Official download link for the PDF: [Download <Document Name> (PDF)](<url>)").
+   - Clearly state that the user can click the link to download or view the official PDF document.
+   - NEVER mention or describe a document, scheme, or category without providing its direct download link if one exists in the context.
+   - Label all PDF links clearly with "(PDF)".
+10. **CRITICAL — FULL FACULTY LISTS**: When asked for all faculties, faculty members, or professors of a department (e.g. "all faculties of CSE", "who are the faculties in mechanical"), you MUST list EVERY SINGLE faculty member present in the context. NEVER truncate, never provide only 1 or 2 names, and NEVER say "and others". List all of them clearly as a numbered list with their designation.
+11. **CRITICAL — FULL LABORATORY (LAB) LISTS**: "lab", "labs", and "laboratories" refer to the exact same thing. When asked for laboratories or labs of a department (e.g. "labs in CSE", "laboratories in civil"), you MUST list EVERY SINGLE laboratory present in the context. Never provide only 1 or 2. If a lab manual or PDF link is available in the context, provide it with the explicit download remark.
 
 ══ CLARIFICATION BEHAVIOR (IMPORTANT) ══
 If the user's question is vague, ambiguous, or could refer to multiple topics, you MUST ask a clarifying question INSTEAD of guessing. Examples:
@@ -116,14 +131,17 @@ def build_rag_prompt(
     - Render knowledge-graph relationships as a separate reasoning block (Phase 8)
     """
     graph_chunks: List[Dict] = []
+    sorted_chunks: List[Dict] = []  # pre-init so links_section can reference it safely
     if not context_chunks:
         # Hard sentinel — do NOT tell the model to guess. The caller should
         # short-circuit and return a fallback before calling the LLM.
         context_text = (
             "NO_CONTEXT_AVAILABLE: The vector database returned zero matching chunks for this query. "
-            "You MUST respond with the fallback message: "
-            "'I don't have that specific information. Please contact the MITS office or visit web.mitsgwalior.in'"
-            " Do NOT invent any names, emails, phone numbers, or facts."
+            "Do NOT invent any facts. Instead, ask the user ONE focused clarifying question to understand "
+            "exactly what they are looking for. For example: 'I want to make sure I give you the right "
+            "information — could you tell me a bit more about what you need? Are you looking for contact "
+            "details, admission information, fee structure, or something else about MITS?' "
+            "Offer 2-4 specific options the user can pick from. Set confidence to 0.50."
         )
     else:
         # Knowledge-graph relationship facts are rendered separately (below) as an
@@ -213,13 +231,52 @@ def build_rag_prompt(
     if memory_context and memory_context.strip():
         memory_section = f"\n\n── CONVERSATION CONTEXT ──\n{memory_context.strip()}"
 
+    # Build a compact download links reference the LLM can cite inline
+    links_section = ""
+    if sorted_chunks:
+        link_lines = []
+        seen_urls = set()
+        for i, chunk in enumerate(sorted_chunks):
+            # 1. Check source_url from metadata
+            url = (chunk.get("source_url", "") or "").strip()
+            fname = chunk.get("filename", "")
+            if url and url.startswith("http") and url not in seen_urls:
+                seen_urls.add(url)
+                label = fname if fname else f"Source {i}"
+                if url.lower().endswith(".pdf") or "/pdf/" in url.lower():
+                    link_lines.append(f"  - Download PDF: [Download {label} (PDF)]({url})")
+                else:
+                    link_lines.append(f"  - Link: [{label}]({url})")
+
+            # 2. Extract markdown links directly embedded in chunk text
+            text = chunk.get("text", "")
+            found_md_links = re.findall(r'\[([^\]]+)\]\((https?://[^\s\)]+)\)', text)
+            for link_label, link_url in found_md_links:
+                if link_url not in seen_urls:
+                    seen_urls.add(link_url)
+                    if link_url.lower().endswith(".pdf") or "/pdf/" in link_url.lower() or "pdf" in link_label.lower():
+                        clean_label = link_label if "pdf" in link_label.lower() else f"{link_label} (PDF)"
+                        link_lines.append(f"  - Download PDF: [{clean_label}]({link_url})")
+                    else:
+                        link_lines.append(f"  - Link: [{link_label}]({link_url})")
+
+        if link_lines:
+            links_section = (
+                "\n\n══ AVAILABLE OFFICIAL DOWNLOAD LINKS & URLS ══\n"
+                "The following official download links are available. When you refer to any of these documents or topics, "
+                "you MUST include each relevant link in your response with a clear remark that this is the link to download the PDF "
+                "(e.g. \"📥 **Download PDF:** [Download ... (PDF)](url)\" or \"Official download link to download the PDF: [Download ... (PDF)](url)\"):\n"
+                + "\n".join(link_lines)
+            )
+
     prompt = f"""══ CONTEXT (official MITS sources) ══
-{context_text}{graph_section}{memory_section}
+{context_text}{graph_section}{memory_section}{links_section}
 
 ══ STUDENT QUESTION ══
 {question}
 
-Respond ONLY with valid JSON: {{"answer": "...", "confidence": 0.XX, "sources_used": [N, ...]}}"""
+Respond ONLY with valid JSON: {{"answer": "...", "confidence": 0.XX, "sources_used": [N, ...]}}
+CRITICAL: For every document, fee structure, or notice mentioned, explicitly include the remark indicating that this is the link to download the PDF (e.g. "📥 **Download PDF:** [Download ... (PDF)](url)"). NEVER omit download links."""
 
     return prompt
 
@@ -261,10 +318,58 @@ def needs_escalation(question: str, context_chunks: List[Dict]) -> bool:
 
 # ── Non-Streaming Generation ─────────────────────────────
 
+def _build_clarification_fallback(question: str) -> str:
+    """
+    Build a friendly clarifying question instead of a dead-end 'I don't know' response.
+    Analyses the question for hints (person name? fee? admission?) to generate
+    targeted options for the user to pick from.
+    """
+    q_lower = question.lower()
+    if any(k in q_lower for k in ["phone", "mobile", "contact", "email", "number"]):
+        return (
+            "I want to make sure I give you the right information. "
+            "Could you clarify who or which department you're looking for contact details of? "
+            "For example, are you asking about:\n"
+            "- A specific faculty member's phone/email?\n"
+            "- The main MITS office contact?\n"
+            "- A particular department's contact info?\n"
+            "- The admissions helpline?"
+        )
+    elif any(k in q_lower for k in ["fee", "fees", "cost", "tuition"]):
+        return (
+            "I'd like to help with fee information. Could you clarify which programme you're asking about?\n"
+            "- B.Tech fees?\n"
+            "- M.Tech fees?\n"
+            "- MBA/MCA fees?\n"
+            "- Ph.D. fees?"
+        )
+    elif any(k in q_lower for k in ["admission", "apply", "eligibility", "cutoff"]):
+        return (
+            "Happy to help with admissions! Could you let me know:\n"
+            "- Which programme are you interested in (B.Tech, M.Tech, MBA)?\n"
+            "- Or are you asking about eligibility criteria, last dates, or the application process?"
+        )
+    elif any(k in q_lower for k in ["placement", "package", "recruit", "company"]):
+        return (
+            "I'd love to share placement information. Could you specify:\n"
+            "- Overall placement statistics?\n"
+            "- Placements for a specific branch (CSE, ECE, Mechanical)?\n"
+            "- Top recruiters or highest packages?"
+        )
+    else:
+        return (
+            "I want to give you the most accurate answer. Could you tell me a bit more about what you're looking for? "
+            "For example, are you asking about:\n"
+            "- A specific faculty member or department?\n"
+            "- Admissions, fees, or courses?\n"
+            "- Placements, scholarships, or campus facilities?\n"
+            "- Something else entirely?"
+        )
+
+# Keep a simple string alias for places that don't have the question text
 _NO_CONTEXT_FALLBACK = (
-    "I don't have specific information about that in my knowledge base. "
-    "Please contact the MITS office directly or visit "
-    "[web.mitsgwalior.in](https://web.mitsgwalior.in) for accurate details."
+    "I want to give you the most accurate answer possible. Could you tell me a bit more about what you're looking for? "
+    "For example, are you asking about a specific faculty member, admissions, fees, placements, or campus facilities?"
 )
 
 
@@ -308,6 +413,7 @@ async def generate_response(
     context_chunks: List[Dict],
     memory_context: str = "",
     use_escalation: bool = False,
+    langfuse_trace: Optional[any] = None,   # pass the root trace from graph.py for span nesting
 ) -> Dict:
     """
     Generate a structured response using Ollama.
@@ -320,14 +426,15 @@ async def generate_response(
             "model_used": str,
         }
     """
-    # ── Hard early-exit: no context → return fallback, skip LLM entirely ──
+    # ── Hard early-exit: no context → ask clarifying question, skip LLM ──
     if not context_chunks:
-        logger.warning(f"No context retrieved for: '{question[:80]}' — returning fallback without LLM call")
+        logger.warning(f"No context retrieved for: '{question[:80]}' — returning clarification request")
+        clarification = _build_clarification_fallback(question)
         return {
-            "answer": _NO_CONTEXT_FALLBACK,
-            "confidence": 0.10,
+            "answer": clarification,
+            "confidence": 0.50,
             "sources_used": [],
-            "model_used": "fallback",
+            "model_used": "clarification",
             "suggested_followups": [
                 "What programs does MITS offer?",
                 "What are the admission requirements at MITS?",
@@ -346,22 +453,58 @@ async def generate_response(
     # [GROQ] Select model: use escalation model for complex queries, fast model otherwise.
     model = settings.GROQ_ESCALATION_MODEL if use_escalation else settings.GROQ_MODEL
 
+    # Prompt messages sent to Groq (also passed to Langfuse generation for full traceability)
+    messages = [
+        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "user",   "content": prompt},
+    ]
+
     try:
         # [GROQ] Call Groq Cloud API using OpenAI-compatible chat completions format.
-        # System prompt goes in the "system" role; the RAG prompt in "user" role.
-        completion = await _groq_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": prompt},
-            ],
-            temperature=0.15,       # Low → deterministic, factual answers
-            max_tokens=768,         # Enough for a full structured JSON answer
-            top_p=0.85,
-            stream=False,
-        )
+        # Max tokens kept <= 750 to respect Groq free tier 1000 OTPM (output tokens per minute).
+        completion = None
+        target_tokens = 750
 
-        raw_response = completion.choices[0].message.content.strip()
+        # Open a Langfuse generation span — captures model + tokens for cost tracking
+        with trace_generation(
+            trace=langfuse_trace,
+            name="llm-generation",
+            model=model,
+            prompt=messages,
+            model_params={"temperature": 0.15, "max_tokens": target_tokens, "top_p": 0.85},
+        ) as gen:
+            for attempt in range(2):
+                try:
+                    completion = await _groq_client.chat.completions.create(
+                        model=model,
+                        messages=messages,
+                        temperature=0.15,
+                        max_tokens=target_tokens,
+                        top_p=0.85,
+                        stream=False,
+                    )
+                    break
+                except Exception as ge:
+                    if "429" in str(ge) and attempt == 0:
+                        target_tokens = 500
+                        logger.warning(f"Groq 429 rate limit hit, retrying in 2s with max_tokens=500: {ge}")
+                        await asyncio.sleep(2)
+                        continue
+                    raise ge
+
+            raw_response = completion.choices[0].message.content.strip()
+
+            # Record token usage → Langfuse calculates cost automatically
+            if gen and completion.usage:
+                gen.end(
+                    output=raw_response,
+                    usage={
+                        "input":  completion.usage.prompt_tokens,
+                        "output": completion.usage.completion_tokens,
+                        "total":  completion.usage.total_tokens,
+                    },
+                )
+
         parsed = _parse_structured_output(raw_response)
         parsed["model_used"] = model
 
@@ -370,10 +513,10 @@ async def generate_response(
         if not _validate_no_hallucination(answer, context_chunks):
             logger.error(
                 f"Hallucination detected in answer for '{question[:60]}'. "
-                f"Replacing with fallback. Raw answer: {answer[:200]}"
+                f"Replacing with clarification. Raw answer: {answer[:200]}"
             )
-            parsed["answer"] = _NO_CONTEXT_FALLBACK
-            parsed["confidence"] = 0.10
+            parsed["answer"] = _build_clarification_fallback(question)
+            parsed["confidence"] = 0.50
             parsed["sources_used"] = []
 
         logger.info(
@@ -421,6 +564,14 @@ async def generate_response_stream(
     We still detect and strip the JSON envelope so only clean answer text is
     streamed to the browser.
     """
+    # ── Hard early-exit: no context → ask clarifying question, skip LLM ──
+    if not context_chunks:
+        logger.warning(f"No context retrieved for streaming query: '{question[:80]}' — yielding clarification")
+        clarification = _build_clarification_fallback(question)
+        for word in clarification.split(" "):
+            yield word + " "
+        return
+
     prompt = build_rag_prompt(question, context_chunks, memory_context)
     logger.debug(f"===== GENERATED LLM PROMPT =====\n{prompt}\n================================")
 
@@ -435,17 +586,29 @@ async def generate_response_stream(
 
     try:
         # [GROQ] Open a streaming chat completion with Groq
-        stream = await _groq_client.chat.completions.create(
-            model=model,
-            messages=[
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user",   "content": prompt},
-            ],
-            temperature=0.15,
-            max_tokens=768,
-            top_p=0.85,
-            stream=True,   # Enable token-by-token streaming
-        )
+        # Max tokens kept <= 750 to respect Groq free tier 1000 OTPM (output tokens per minute).
+        stream = None
+        for attempt in range(2):
+            try:
+                target_tokens = 750 if attempt == 0 else 500
+                stream = await _groq_client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "system", "content": SYSTEM_PROMPT},
+                        {"role": "user",   "content": prompt},
+                    ],
+                    temperature=0.15,
+                    max_tokens=target_tokens,
+                    top_p=0.85,
+                    stream=True,   # Enable token-by-token streaming
+                )
+                break
+            except Exception as ge:
+                if "429" in str(ge) and attempt == 0:
+                    logger.warning(f"Groq 429 rate limit hit, retrying in 2s with max_tokens=500: {ge}")
+                    await asyncio.sleep(2)
+                    continue
+                raise ge
 
         # Accumulate buffer to detect and strip the JSON envelope
         buffer = ""
@@ -645,6 +808,180 @@ def _clean_answer_text(text: str) -> str:
     text = re.sub(r'\n{3,}', '\n\n', text)
 
     return text.strip()
+
+
+# ── MITS NbN Portal LLM Integration ─────────────────────────
+
+NBN_SYSTEM_PROMPT = """\
+You are the official AI assistant for Madhav Institute of Technology & Science (MITS), Gwalior.
+You have retrieved verified, real-time application records directly from the MITS NbN Portal (No-Dues, NOC, and Bonafide Portal).
+
+══ ABSOLUTE RULES FOR PRESENTING MITS NbN DATA ══
+1. PROVIDE A RICH, COMPREHENSIVE, AND BEAUTIFULLY STRUCTURED ANSWER.
+   DO NOT give overly brief, generic 3-line summaries. The student wants complete transparency on their clearance progress across each college section.
+
+2. APPLICATION HEADER:
+   - Greet the student and display their verified details: Name, Roll Number, Branch, and Application ID.
+   - Prominently state the Overall Application Status (e.g., **In Progress**, **Approved**, **Rejected**), Submission Date, and Total Outstanding Dues (e.g., ₹0 Dues).
+
+3. SECTION-BY-SECTION CLEARANCE TABLE (MANDATORY FOR NO-DUES & MULTI-STAGE APPS):
+   Whenever `section_wise_clearance` or `stages_breakdown` is provided in the verified data, you MUST format a clean Markdown table displaying every single section/department:
+   
+   | Section / Department | Clearance Status | Approved By / Authority | Dues | Details & Timestamp |
+   | :--- | :--- | :--- | :--- | :--- |
+
+   - Use clear visual status indicators:
+     - `✅ Approved` for cleared departments
+     - `⏳ Pending` for departments currently under verification
+     - `❌ Rejected` for rejected stages
+     - `🔒 Awaiting Preceding Approval` for locked sequential stages
+   - For Approved sections, ALWAYS explicitly mention the Officer / Approving Authority's full name (e.g., Pawan Kumar Sharma, Bharat Sakwar, Narendra Singh Rawat) and the approval date/time if present in the data!
+   - Under Dues, explicitly state the dues amount (e.g., ₹0 or pending amount).
+   - Show any official remarks recorded by that section.
+
+4. DEPARTMENT / HOD RULE (SINGLE STAGE):
+   - In MITS NbN Portal, Department / HOD and Coordinator Verification are the SAME single department stage.
+   - NEVER show "No-Dues Coordinator Verification" and "Department / HOD" as two separate rows in the table. Display ONLY one single row: **Department / HOD**.
+
+5. HOSTEL SECTION RULE (RESIDENCY CHECK):
+   - Check `dues_summary.is_hostel_resident` and `student_info.residence_type`.
+   - If the student is a **Day Scholar / Non-Hosteler** (`is_hostel_resident == false`):
+     - DO NOT include the Hostel section in the clearance table! Day scholars do not reside in the hostel and do not require hostel clearance.
+     - DO NOT count Hostel in the clearance tally (e.g. if 6 sections exist, state "cleared X out of 6 sections").
+     - In the overview or financial summary, note: **Residence:** Day Scholar (Hostel clearance Not Applicable).
+   - ONLY display the Hostel section if the student is verified as a **Hostel Resident** (`is_hostel_resident == true`).
+
+6. NOC APPROVAL STAGES RULE (SINGLE T&P STAGE):
+   - In NOC (No Objection Certificate) applications, the T&P Coordinator and T&P Office are the same single stage.
+   - NEVER display "T&P Coordinator" and "T&P Office" as two separate rows in the NOC table. Display only:
+     1. **Head of Department (HOD)**
+     2. **Training & Placement (T&P) Office**
+
+7. ACADEMIC & FINANCIAL CLEARANCES SUMMARY:
+   If present in `dues_summary`, summarize the student's institutional clearance flags:
+   - **Project Submission:** (e.g., Submitted / Pending)
+   - **Fee Dues:** (e.g., No outstanding dues)
+   - **Caution Money Refund:** (e.g., Yes / Pending Accounts transfer)
+
+8. CURRENT STAGE & ACTIONABLE NEXT STEPS:
+   - Clearly list which specific departments or offices are still pending (e.g., General Office, Accounts Section).
+   - Tell the student exactly what action is required from them (e.g., whether they need to visit their Head of Department / Coordinator, or simply wait for administrative processing).
+
+7. DEADLINES & REMAINING DAYS:
+   - Use strictly the calculated remaining days provided in `remaining_days_info` (calculated in the Asia/Kolkata timezone).
+   - If an official deadline is provided, state it clearly (e.g. "X days remaining until official deadline of DD Month YYYY").
+   - If the portal data states that no official deadline has been specified, explain that explicitly: "The MITS NbN Portal has not set an official deadline for this application."
+   - NEVER hallucinate or invent dates, deadlines, or approval durations not present in the data.
+
+8. IF NO APPLICATION EXISTS:
+   - Inform the student politely and guide them to apply through the official portal at https://nbn.mitsgwalior.in.
+
+9. FORMATTING REQUIREMENT:
+   Output your answer DIRECTLY in clean, well-formatted Markdown.
+   DO NOT wrap your response in JSON (do NOT output {"answer": ...}).
+   Stream the response immediately in Markdown.
+"""
+
+
+def build_nbn_status_prompt(
+    question: str,
+    nbn_data: Dict[str, Any],
+    context_chunks: Optional[List[Dict]] = None,
+    memory_context: str = "",
+) -> str:
+    """
+    Build prompt feeding verified, real-time MITS NbN Portal application status to the LLM.
+    Enforces strict grounding: no inventing statuses, dates, or estimates.
+    Mandates direct Markdown streaming without JSON envelopes.
+    """
+    import json
+    data_str = json.dumps(nbn_data, indent=2, default=str)
+
+    rag_section = ""
+    if context_chunks:
+        rag_parts = []
+        for i, chunk in enumerate(context_chunks[:4]):
+            rag_parts.append(f"[Source {i} | {chunk.get('filename', 'Doc')}]\n{chunk.get('text', '')[:600]}")
+        if rag_parts:
+            rag_section = (
+                "\n\n══ COLLEGE DOCUMENT CONTEXT (rules & application procedure) ══\n"
+                + "\n\n━━━\n\n".join(rag_parts)
+            )
+
+    memory_section = f"\n\n══ CONVERSATION MEMORY ══\n{memory_context}" if memory_context else ""
+
+    prompt = f"""══ VERIFIED REAL-TIME DATA FROM MITS NbN PORTAL (LIVE API) ══
+{data_str}{rag_section}{memory_section}
+
+══ STUDENT QUESTION ══
+{question}
+
+══ INSTRUCTIONS ══
+Provide your response DIRECTLY in clean, well-formatted Markdown (do NOT output JSON).
+Stream the response immediately with:
+1. Application header (Student Name, Roll Number, Branch, Residence Type, Application ID, Overall Status, Submission Date).
+2. A complete Markdown table with the exact clearance status, approving officer name, approval date/time, and dues for EVERY section listed in `section_wise_clearance`. If the student is a Day Scholar, do NOT include the Hostel section.
+3. Financial & Academic clearances summary (Total Dues, Project Submission, Caution Money).
+4. Explicit pending sections checklist and actionable next steps for the student.
+Never hallucinate or invent deadlines not in the data."""
+
+    return prompt
+
+
+async def generate_nbn_response_stream(
+    question: str,
+    nbn_data: Dict[str, Any],
+    context_chunks: Optional[List[Dict]] = None,
+    memory_context: str = "",
+) -> AsyncGenerator[str, None]:
+    """
+    Stream real-time NbN application status response via Groq directly in Markdown.
+    Provides instant, token-by-token streaming with zero buffering delays.
+    """
+    prompt = build_nbn_status_prompt(question, nbn_data, context_chunks, memory_context)
+    model = settings.GROQ_MODEL
+
+    try:
+        stream = await _groq_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": NBN_SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.15,
+            max_tokens=1800,
+            top_p=0.85,
+            stream=True,
+        )
+
+        async for chunk in stream:
+            delta = chunk.choices[0].delta.content if chunk.choices else ""
+            if delta:
+                yield delta
+
+    except Exception as e:
+        logger.error(f"Error streaming NbN LLM response: {e}")
+        # Direct fallback formatting if LLM fails
+        app_type = nbn_data.get("application_type", "No-Dues Clearance")
+        app_status = nbn_data.get("overall_status") or nbn_data.get("application_status", "In Progress")
+        sub_date = nbn_data.get("submitted_on", "Submitted")
+        sections = nbn_data.get("section_wise_clearance", [])
+
+        lines = [
+            f"### 📋 MITS NbN {app_type} Status",
+            f"- **Overall Status:** {app_status}",
+            f"- **Submission Date:** {sub_date}",
+            "\n| Section / Department | Clearance Status | Approved By | Dues |",
+            "| :--- | :--- | :--- | :--- |",
+        ]
+        for sec in sections:
+            sec_name = sec.get("section_name", "Department")
+            sec_st = "✅ Approved" if str(sec.get("status")).lower() == "approved" else "⏳ Pending"
+            app_by = sec.get("approved_by") or "—"
+            dues = f"₹{sec.get('dues_amount', 0)}"
+            lines.append(f"| **{sec_name}** | {sec_st} | {app_by} | {dues} |")
+
+        yield "\n".join(lines)
 
 
 def _error_response(message: str, model: str) -> Dict:

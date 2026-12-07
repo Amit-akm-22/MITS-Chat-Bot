@@ -340,6 +340,112 @@ class SemanticCache(Base):
     )
 
 
+# ── MITS NbN Portal OAuth Integration ──────────────────────
+
+class LinkedNbnAccount(Base):
+    """
+    Secure OAuth 2.0 account linking between chatbot student and MITS NbN Portal.
+    Tokens are stored encrypted at rest and never exposed to frontend or LLM context.
+    """
+    __tablename__ = "linked_nbn_accounts"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    chatbot_user_id: Mapped[str] = mapped_column(String(255), unique=True, index=True, nullable=False)
+    nbn_student_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    nbn_student_email: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    nbn_student_name: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    encrypted_access_token: Mapped[str] = mapped_column(Text, nullable=False)
+    encrypted_refresh_token: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    token_type: Mapped[str] = mapped_column(String(50), default="Bearer", nullable=False)
+    token_expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    scopes: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+
+class NbnOAuthState(Base):
+    """
+    Transient OAuth 2.0 PKCE state record for authorization code flow.
+    Enforces state validation, PKCE code_verifier challenge verification, and expiry.
+    """
+    __tablename__ = "nbn_oauth_states"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    state: Mapped[str] = mapped_column(String(128), unique=True, index=True, nullable=False)
+    code_verifier: Mapped[str] = mapped_column(String(128), nullable=False)
+    chatbot_user_id: Mapped[str] = mapped_column(String(255), index=True, nullable=False)
+    session_id: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    pending_query: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+# ── Ragas Evaluation Persistence ─────────────────────────
+
+class RagasEvalRun(Base):
+    """
+    Historical record of an offline RAGAS evaluation run.
+    Stores aggregate metric scores, quality gate status, and complete environment configuration.
+    """
+    __tablename__ = "ragas_eval_runs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    model_version: Mapped[str] = mapped_column(String(100), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(String(50), default="v1.0", nullable=False)
+    embedding_model: Mapped[str] = mapped_column(String(100), nullable=False)
+    retrieval_config: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    dataset_version: Mapped[str] = mapped_column(String(50), default="v2.0-verified", nullable=False)
+    total_samples: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+
+    # 5 Ragas core metric aggregate scores (0.0 to 1.0)
+    faithfulness_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    answer_relevancy_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    context_precision_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    context_recall_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    answer_correctness_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    overall_score: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+
+    thresholds: Mapped[dict] = mapped_column(JSON, default=dict, nullable=False)
+    passed_quality_gate: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    duration_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    triggered_by: Mapped[str] = mapped_column(String(50), default="cli", nullable=False)  # cli | ci | admin_dashboard
+    status: Mapped[str] = mapped_column(String(20), default="completed", nullable=False)  # running | completed | failed
+    error_message: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+    items: Mapped[List["RagasEvalItem"]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", lazy="selectin"
+    )
+
+
+class RagasEvalItem(Base):
+    """
+    Individual question evaluation result within a RAGAS run.
+    Contains question, ground truth, model response, retrieved chunks, and granular metrics.
+    """
+    __tablename__ = "ragas_eval_items"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    run_id: Mapped[str] = mapped_column(String(36), ForeignKey("ragas_eval_runs.id", ondelete="CASCADE"), nullable=False, index=True)
+    question: Mapped[str] = mapped_column(Text, nullable=False)
+    category: Mapped[str] = mapped_column(String(50), nullable=False, index=True)
+    ground_truth: Mapped[str] = mapped_column(Text, nullable=False)
+    generated_answer: Mapped[str] = mapped_column(Text, nullable=False)
+    retrieved_contexts: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+
+    faithfulness: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    answer_relevancy: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    context_precision: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    context_recall: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    answer_correctness: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    passed_gate: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    error_details: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    run: Mapped["RagasEvalRun"] = relationship(back_populates="items")
+
+
 # ── Database Lifecycle ───────────────────────────────────
 
 async def init_db():

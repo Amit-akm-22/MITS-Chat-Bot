@@ -24,16 +24,25 @@
 
   --shadow-card: 0 0 0 1px rgba(255,255,255,0.05), 0 8px 32px rgba(0,0,0,0.4);
   --shadow-glow: 0 0 24px rgba(139, 92, 246, 0.25);
+
+  /* ── Header height ─ keep in sync with .zen-header-inner padding ─ */
+  --header-h: 58px;
 }
 
-/* ── Reset & Base ───────────────────────────────────────────────────────── */
+/* ── Reset & Base ──────────────────────────────────────────── */
 *, *::before, *::after { box-sizing: border-box; }
+
+html {
+  /* Offset scroll targets so the sticky header never covers them */
+  scroll-padding-top: var(--header-h);
+}
 
 html, body {
   height: 100%;
   margin: 0;
   padding: 0;
 }
+
 
 body {
   background: var(--bg-base);
@@ -56,7 +65,6 @@ body {
   flex-direction: column;
   width: 100%;
   min-height: 100svh;
-  overflow: hidden;
   background: var(--bg-base);
 }
 
@@ -124,25 +132,33 @@ body {
   top: 0;
   z-index: 50;
   width: 100%;
-  background: rgba(8, 8, 15, 0.7);
+  height: var(--header-h);
+  display: flex;
+  align-items: center;
+  background: rgba(8, 8, 15, 0.85);
   backdrop-filter: blur(24px);
   -webkit-backdrop-filter: blur(24px);
   border-bottom: 1px solid var(--border-subtle);
 }
 
 .zen-header-inner {
-  max-width: 860px;
+  width: 100%;
+  max-width: 980px;
   margin: 0 auto;
-  padding: 0.85rem 1.5rem;
+  padding: 0 1.25rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 1rem;
 }
+
 
 .zen-logo-group {
   display: flex;
   align-items: center;
   gap: 0.65rem;
+  text-decoration: none;
+  cursor: pointer;
 }
 
 .zen-logo-icon {
@@ -174,6 +190,82 @@ body {
   letter-spacing: 0.02em;
 }
 
+.zen-header-actions {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.zen-header-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: rgba(255, 255, 255, 0.75);
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 0.6rem;
+  padding: 0.35rem 0.65rem;
+  transition: all 0.15s ease;
+  cursor: pointer;
+}
+
+.zen-header-btn:hover {
+  color: #fff;
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(255, 255, 255, 0.16);
+}
+
+.zen-header-btn--active {
+  background: rgba(139, 92, 246, 0.15);
+  color: #c4b5fd;
+  border-color: rgba(139, 92, 246, 0.35);
+}
+
+.zen-header-signin-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  font-size: 0.75rem;
+  font-weight: 600;
+  color: #ffffff;
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.4), rgba(99, 102, 241, 0.3));
+  border: 1px solid rgba(139, 92, 246, 0.45);
+  border-radius: 0.6rem;
+  padding: 0.35rem 0.75rem;
+  transition: all 0.2s ease;
+  cursor: pointer;
+  box-shadow: 0 0 12px rgba(139, 92, 246, 0.25);
+}
+
+.zen-header-signin-btn:hover {
+  background: linear-gradient(135deg, rgba(139, 92, 246, 0.6), rgba(99, 102, 241, 0.5));
+  border-color: rgba(167, 139, 250, 0.6);
+  box-shadow: 0 0 18px rgba(139, 92, 246, 0.4);
+  transform: translateY(-1px);
+}
+
+.zen-student-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  font-size: 0.75rem;
+  font-weight: 500;
+  color: #fff;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 99px;
+  padding: 0.25rem 0.65rem 0.25rem 0.35rem;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.zen-student-pill:hover {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: rgba(139, 92, 246, 0.4);
+}
+
 .zen-header-badge {
   display: flex;
   align-items: center;
@@ -200,6 +292,8 @@ body {
   50% { opacity: 0.6; transform: scale(0.85); }
 }
 
+
+
 /* ── Main ────────────────────────────────────────────────────────────────── */
 .zen-main {
   position: relative;
@@ -210,13 +304,12 @@ body {
   max-width: 860px;
   width: 100%;
   margin: 0 auto;
-  padding: 0 1.25rem 1.5rem;
+  padding: 0 1.25rem 0.25rem;
 }
 
 /* ── Messages Wrap ──────────────────────────────────────────────────────── */
 .zen-messages-wrap {
   flex: 1;
-  overflow-y: auto;
   padding: 1.5rem 0;
   display: flex;
   flex-direction: column;
@@ -331,6 +424,8 @@ body {
   display: flex;
   gap: 0.75rem;
   align-items: flex-start;
+  /* Ensure the sticky header never hides the top of a message */
+  scroll-margin-top: calc(var(--header-h) + 1rem);
 }
 
 .zen-msg-row--user { flex-direction: row-reverse; }
@@ -381,13 +476,12 @@ body {
 }
 
 .zen-bubble--bot {
-  background: rgba(255, 255, 255, 0.035);
+  background: rgba(18, 14, 28, 0.75);
   border: 1px solid var(--border-subtle);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
   color: var(--text-primary);
   border-radius: var(--radius-xl) var(--radius-xl) var(--radius-xl) 0.3rem;
   box-shadow: var(--shadow-card);
+  contain: content;
 }
 
 /* Markdown inside bot bubble */
@@ -567,10 +661,28 @@ body {
 
 /* ── Input Area ──────────────────────────────────────────────────────────── */
 .zen-input-outer {
+  width: 100%;
+  transition: all 0.25s ease-out;
+}
+
+/* While chatbot is thinking / generating: sticky at bottom */
+.zen-input-outer--typing {
   position: sticky;
   bottom: 0;
   padding-top: 0.75rem;
-  background: linear-gradient(to top, var(--bg-base) 70%, transparent);
+  padding-bottom: 0;
+  background: linear-gradient(to top, var(--bg-base) 85%, transparent);
+  z-index: 30;
+}
+
+/* When response came (finished): moves naturally to the last (below all messages) */
+.zen-input-outer--idle {
+  position: relative;
+  margin-top: 1.5rem;
+  padding-top: 0.75rem;
+  padding-bottom: 0;
+  background: transparent;
+  z-index: 10;
 }
 
 .zen-input-card {
@@ -760,3 +872,4 @@ body {
 }
 
 .zen-footer-credit:hover { color: var(--violet-400); }
+

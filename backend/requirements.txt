@@ -51,6 +51,8 @@ celery==5.4.0
 # ── Security ─────────────────────────────────────────
 PyJWT==2.9.0
 python-multipart==0.0.12
+cryptography>=42.0.0
 
-# ── Utilities ────────────────────────────────────────
+# ── Utilities & NLP ──────────────────────────────────
 python-dotenv==1.0.1
+pyspellchecker>=0.8.0

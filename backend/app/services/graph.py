@@ -58,6 +58,8 @@ class ChatState(TypedDict, total=False):
     memory_context: str
     # Generation
     answer: str
+    # Observability
+    langfuse_trace: Optional[any]  # root Langfuse trace, threaded through pipeline
     confidence: float
     sources_used: List[int]
     model_used: str
@@ -202,7 +204,7 @@ async def rerank_node(state: ChatState) -> ChatState:
 
 
 async def generate_node(state: ChatState) -> ChatState:
-    """Generate response using 3B or 7B based on complexity."""
+    """Generate response using fast or escalation model based on complexity."""
     use_7b = needs_escalation(state["question"], state.get("context_chunks", []))
 
     result = await generate_response(
@@ -210,6 +212,7 @@ async def generate_node(state: ChatState) -> ChatState:
         context_chunks=state.get("context_chunks", []),
         memory_context=state.get("memory_context", ""),
         use_escalation=use_7b,
+        langfuse_trace=state.get("langfuse_trace"),  # threads trace for span nesting
     )
 
     state["answer"] = result["answer"]
@@ -217,7 +220,7 @@ async def generate_node(state: ChatState) -> ChatState:
     # [OLLAMA — DISABLED] Originally: state["model_used"] = result.get("model_used", settings.OLLAMA_MODEL)
     # [GROQ] Default to Groq model
     state["model_used"] = result.get("model_used", getattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b"))
-    
+
     # Store prompt debugging info
     from app.services.llm_service import build_rag_prompt, SYSTEM_PROMPT
     state["prompt_debug"] = {
@@ -226,7 +229,7 @@ async def generate_node(state: ChatState) -> ChatState:
         "full_prompt": build_rag_prompt(state["question"], state.get("context_chunks", []), state.get("memory_context", "")),
         "retrieved_chunks": [c.get("text") for c in state.get("context_chunks", [])]
     }
-    
+
     return state
 
 
@@ -238,18 +241,22 @@ async def validate_node(state: ChatState) -> ChatState:
         state["answer"], state.get("confidence", 0), has_context
     )
 
-    # Build citations from used sources
+    # Build citations from used sources (preserve all top chunks with content)
     citations = []
-    seen = set()
-    for chunk in state.get("context_chunks", []):
-        doc_id = chunk.get("document_id", "")
-        if doc_id not in seen:
-            seen.add(doc_id)
-            citations.append({
-                "title": chunk.get("filename", "Unknown Document"),
-                "url": chunk.get("source_url") or None,
-                "relevance_score": round(chunk.get("rerank_score", chunk.get("score", 0)), 3),
-            })
+    for chunk in state.get("context_chunks", [])[:8]:
+        citations.append({
+            "id": chunk.get("id", ""),
+            "chunk_id": chunk.get("id", ""),
+            "chunk_index": chunk.get("chunk_index", 0),
+            "title": chunk.get("filename", "Unknown Document"),
+            "filename": chunk.get("filename", "Unknown Document"),
+            "url": chunk.get("source_url") or None,
+            "chunk_text": chunk.get("text") or chunk.get("chunk_text") or "",
+            "category": chunk.get("category", ""),
+            "relevance_score": round(chunk.get("rerank_score", chunk.get("score", 0)), 3),
+            "source_type": chunk.get("source_type", "uploaded"),
+            "trust_score": float(chunk.get("trust_score", 0.5)),
+        })
     state["citations"] = citations
 
     # Save to memory
@@ -286,7 +293,12 @@ OUT_OF_SCOPE_RESPONSE = (
 
 # ── Main Pipeline ────────────────────────────────────────
 
-async def run_chat_pipeline(question: str, session_id: str, db) -> ChatState:
+async def run_chat_pipeline(
+    question: str,
+    session_id: str,
+    db,
+    langfuse_trace=None,
+) -> ChatState:
     """
     Execute the full LangGraph-style pipeline.
 
@@ -297,7 +309,7 @@ async def run_chat_pipeline(question: str, session_id: str, db) -> ChatState:
     4. Rewrite query (Qwen 3B, ~1s)
     5. Hybrid retrieve (pgvector + BM25)
     6. Rerank (cross-encoder)
-    7. Generate (3B or 7B based on complexity)
+    7. Generate (fast or escalation model based on complexity)
     8. Validate (hallucination guard + citations)
     """
     start_time = time.time()
@@ -307,6 +319,7 @@ async def run_chat_pipeline(question: str, session_id: str, db) -> ChatState:
         "session_id": session_id,
         "context_chunks": [],
         "citations": [],
+        "langfuse_trace": langfuse_trace,  # threaded to generate_node for span nesting
     }
 
     # Step 1: Classify

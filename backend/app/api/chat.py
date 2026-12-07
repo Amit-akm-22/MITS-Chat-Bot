@@ -5,11 +5,13 @@ Routes questions through the LangGraph pipeline with structured responses.
 
 import uuid
 import logging
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Request, HTTPException
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import select
+import httpx
 
-from app.models.schemas import ChatRequest, ChatResponse, FeedbackRequest
+from app.models.schemas import ChatRequest, ChatResponse, FeedbackRequest, FeedbackResponse, GoogleVerifyRequest
 from app.models.database import ChatHistory, ChatFeedback, get_db
 from app.services.rag_pipeline import process_chat
 from app.services.llm_service import generate_response_stream
@@ -18,8 +20,11 @@ from app.services.embeddings import generate_embedding
 from app.services.observability import trace_feedback
 from app.core.rate_limiter import rate_limit_middleware
 from app.core.content_filter import check_input_safety
+from app.core.security import create_access_token
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+settings = get_settings()
 router = APIRouter(prefix="/api/chat", tags=["Chat"])
 
 
@@ -183,6 +188,7 @@ MITS_QUERY_EXPANSIONS = {
     "courses":          "MITS Gwalior courses offered BTech MTech PhD programs branches",
     "departments":      "MITS Gwalior departments branches CSE ECE ME CE IoT AI",
     "faculty":          "MITS Gwalior faculty professors teaching staff departments",
+    "faculties":        "MITS Gwalior faculty professors teaching staff all members departments",
     "student life":     "MITS Gwalior student life clubs activities sports cultural events",
     "student life at mits": "MITS Gwalior student life extracurricular clubs sports cultural activities",
     "sports":           "MITS Gwalior sports facilities ground activities students",
@@ -203,32 +209,139 @@ MITS_QUERY_EXPANSIONS = {
     "infrastructure":   "MITS Gwalior infrastructure buildings labs classrooms facilities",
     "laboratory":       "MITS Gwalior laboratories labs equipment facilities departments",
     "labs":             "MITS Gwalior laboratories equipment practical facilities",
+    # Department-specific expansions
+    "csd":              "MITS Gwalior CSD Computer Science and Design department faculty courses",
+    "csd department":   "MITS Gwalior Computer Science and Design CSD department faculty HOD courses",
+    "cs design":        "MITS Gwalior Computer Science and Design CSD department",
+    "mac":              "MITS Gwalior MAC Mathematics and Computing department faculty courses",
+    "biotech":          "MITS Gwalior Biotechnology department faculty courses research",
+    "moodle ims":       "MITS Gwalior IMS Moodle portal contact Atul Chauhan support",
 }
+
+# Common department name mappings for "faculty of X department" queries
+_DEPT_FACULTY_EXPANSIONS = {
+    "csd":  "Computer Science and Design CSD department faculty professors teaching staff MITS Gwalior",
+    "cse":  "Computer Science Engineering CSE department faculty professors staff MITS Gwalior",
+    "ece":  "Electronics Communication Engineering ECE department faculty professors MITS Gwalior",
+    "eee":  "Electrical Engineering EEE department faculty professors staff MITS Gwalior",
+    "me":   "Mechanical Engineering ME department faculty professors staff MITS Gwalior",
+    "ce":   "Civil Engineering CE department faculty professors staff MITS Gwalior",
+    "it":   "Information Technology IT department faculty professors staff MITS Gwalior",
+    "mac":  "Mathematics and Computing MAC department faculty professors staff MITS Gwalior",
+    "mba":  "MBA Management department faculty professors staff MITS Gwalior",
+    "mca":  "MCA Computer Applications department faculty professors staff MITS Gwalior",
+    "biotech": "Biotechnology department faculty professors staff MITS Gwalior",
+    "iot":  "IoT AI Internet of Things department faculty professors staff MITS Gwalior",
+    "physics": "Physics department faculty professors staff MITS Gwalior",
+    "chemistry": "Chemistry department faculty professors staff MITS Gwalior",
+}
+
+# Titles that indicate a person-name query
+_PERSON_TITLE_PREFIXES = ("dr.", "dr ", "prof.", "prof ", "shri.", "shri ", "mr.", "mr ", "ms.", "ms ", "mrs.", "mrs ")
+
 
 def expand_vague_query(question: str) -> str:
     """Expand a short/vague query into a richer retrieval query using MITS context."""
+    import re
     q = question.lower().strip()
-    
-    # Direct match for exact keywords
+
+    # ── 1. Detect person-name queries & contact-of-person queries ────────
+    # e.g. "Dr. Mahesh Parmar", "Atul Chauhan", "who is Dr. Bansal", "who is atul chauhan"
+    # and "phone number of manish dixit", "email of atul chauhan", "manish dixit contact"
+    _contact_prefix_match = re.match(
+        r'^(?:(?:what\s+(?:is|are)|tell\s+me|give\s+me|can\s+you\s+(?:tell|give|share)\s+me|find|get|show)\s+(?:the\s+)?)?'
+        r'(?:phone|contact|mobile|email|number|call|cell)'
+        r'(?:\s+(?:number|no\.?|info|information|details|address|id))*'
+        r'(?:\s+of|\s+for|\s+)?\s*'
+        r'(?:of\s+|for\s+)?'
+        r'((?:(?:dr|prof|mr|mrs|ms|shri)\.?\s+)?[A-Za-z][a-z]+(?:\s+[A-Za-z][a-z]+){0,2})\s*\??$',
+        question.strip(), re.IGNORECASE
+    )
+    _name_first_contact_match = None
+    if not _contact_prefix_match:
+        _name_first_contact_match = re.match(
+            r'^((?:(?:dr|prof|mr|mrs|ms|shri)\.?\s+)?[A-Za-z][a-z]+(?:\s+(?!(?:phone|contact|mobile|email|call|cell|number|no|info|details)\b)[A-Za-z][a-z]+){0,2})\s+'
+            r'(?:(?:phone|contact|mobile|email|call|cell|number)(?:\s+(?:number|no\.?|info|information|details|address|id))?)\s*\??$',
+            question.strip(), re.IGNORECASE
+        )
+
+    if _contact_prefix_match or _name_first_contact_match:
+        matched_name = (_contact_prefix_match or _name_first_contact_match).group(1).strip()
+        return f"{matched_name} MITS Gwalior phone mobile email contact designation faculty professor staff"
+
+    is_name_query = any(q.startswith(p) for p in _PERSON_TITLE_PREFIXES)
+
+    # Also detect "who is X" / "how is X" / "what is X" patterns where X is a person name
+    _who_match = re.match(
+        r'^(?:who|how|what)\s+(?:is|was|are)\s+(?:the\s+)?([A-Za-z][a-z]+(?:\s+[A-Za-z][a-z]+){0,2})$',
+        question.strip(), re.IGNORECASE
+    )
+    if _who_match and not any(kw in q for kw in (
+        "mits", "gwalior", "department", "dept", "course", "fee", "hostel",
+        "placement", "admission", "scholarship", "campus", "head", "hod"
+    )):
+        is_name_query = True
+
+    # Also detect bare name: short (1-3 words), no question/topic words
+    # Works for BOTH Title Case ("Mahesh Parmar") AND lowercase ("mahesh parmar")
+    _TOPIC_KEYWORDS = {
+        # Question / filler words
+        "what", "who", "how", "where", "when", "why", "which", "tell", "explain",
+        "describe", "list", "show", "give", "can", "does", "is", "are", "do", "me", "about",
+        # MITS-specific topic words
+        "mits", "gwalior", "department", "dept", "course", "fee", "hostel",
+        "placement", "admission", "scholarship", "campus", "head", "hod",
+        "lab", "library", "exam", "syllabus", "club", "sports", "bus",
+        "faculty", "faculties", "student", "college", "university",
+    }
+    words = q.split()
+    if (not is_name_query
+            and 1 <= len(words) <= 3
+            and not any(w in _TOPIC_KEYWORDS for w in words)):
+        is_name_query = True  # Looks like a bare name or entity (e.g. "mahesh parmar", "Atul Chauhan")
+
+    if is_name_query:
+        # Strip the who/what/how prefix if present, keep just the name part
+        name_part = re.sub(
+            r'^(?:who|how|what)\s+(?:is|was|are)\s+(?:the\s+)?',
+            '', question.strip(), flags=re.IGNORECASE
+        ).strip()
+        name_part = re.sub(r'^(?:tell me about|about)\s+', '', name_part, flags=re.IGNORECASE).strip()
+        return f"{name_part} MITS Gwalior faculty professor staff designation email contact"
+
+    # ── 2. Detect "faculties/faculty of X department" pattern ─────────────
+    # e.g. "tell me all the faculties of the csd department"
+    dept_faculty_match = re.search(
+        r'(?:faculty|faculties|professors?|teachers?|staff).*?(?:of|in|from)\s+(?:the\s+)?([a-z]+)\s+(?:dept|department)?',
+        q
+    )
+    if dept_faculty_match:
+        dept_key = dept_faculty_match.group(1).strip()
+        if dept_key in _DEPT_FACULTY_EXPANSIONS:
+            return f"{question} {_DEPT_FACULTY_EXPANSIONS[dept_key]}"
+
+    # ── 3. Direct match for exact keywords ───────────────────────────────
     if q in MITS_QUERY_EXPANSIONS:
         return MITS_QUERY_EXPANSIONS[q]
-        
-    words = q.split()
-    
-    # Only expand short, ambiguous queries
-    if len(words) <= 4:
-        # Check if a specific topic key is present (skip generic 'mits' keys for partial matches)
+
+    # ── 4. Only expand short, ambiguous queries ───────────────────────────
+    if len(words) <= 5:
+        # Check if a specific dept key is present (csd, cse, etc.)
+        for dept_key, dept_expansion in _DEPT_FACULTY_EXPANSIONS.items():
+            if dept_key in words:  # exact word match, not substring
+                return f"{question} {dept_expansion}"
+
+        # Check MITS topic expansions
         for key, expansion in MITS_QUERY_EXPANSIONS.items():
-            if key in ["mits", "about mits", "mits gwalior"]:
+            if key in ["mits", "about mits", "mits gwalior", "faculties", "faculty"]:
                 continue
-            # If the topic is in the query (e.g., "mits library"), append expansion to preserve user words
             if key in q:
                 return f"{question} {expansion}"
-                
+
         # If no specific topic matched, just ensure MITS context is appended if missing
         if "mits" not in q and "gwalior" not in q:
             return f"MITS Gwalior {question} details"
-            
+
     return question
 
 
@@ -256,8 +369,14 @@ async def chat(
 
     session_id = request.session_id or str(uuid.uuid4())
     
+    # ── Pre-NLP: Normalization, Spell Check & Interrogative Parsing ──
+    from app.services.nlp_preprocessor import preprocess_query
+    from app.services.nlp_postprocessor import postprocess_response
+    nlp_info = preprocess_query(request.question)
+    clean_question = nlp_info["clean_query"]
+
     # ── Fast-path for greetings ──────────────────────────────
-    generic_ans = get_generic_response(request.question)
+    generic_ans = get_generic_response(clean_question)
     if generic_ans:
         import time
         history = ChatHistory(
@@ -282,7 +401,9 @@ async def chat(
             intent="greeting",
         )
 
-    response = await process_chat(request.question, session_id, db=db, debug=request.debug)
+    from app.core.security import get_student_email_from_request
+    student_user_id = get_student_email_from_request(req) or (request.student_email.strip().lower() if request.student_email else None)
+    response = await process_chat(clean_question, session_id, db=db, debug=request.debug, student_email=student_user_id)
 
     # Log to database
     history = ChatHistory(
@@ -322,8 +443,16 @@ async def chat_stream(
     from sqlalchemy import select, or_
     from app.models.database import FAQEntry
 
+    # ── Pre-NLP: Normalization, Spell Check & Interrogative Parsing ──
+    from app.services.nlp_preprocessor import preprocess_query
+    from app.services.nlp_postprocessor import postprocess_response
+
+    nlp_info = preprocess_query(request.question)
+    clean_question = nlp_info["clean_query"]
+    retrieval_enriched = nlp_info["retrieval_query"]
+
     # Smarter FAQ matching: check if any significant word from the question matches
-    question_clean = request.question.lower().strip()
+    question_clean = clean_question.lower().strip()
     # Split into meaningful keywords (ignore short stopwords)
     keywords = [w for w in question_clean.split() if len(w) > 3]
     
@@ -338,9 +467,9 @@ async def chat_stream(
             .limit(1)
         )
         faq = exact_result.scalar_one_or_none()
-        
-        # NOTE: Removed the aggressive OR-based keyword matching because it was causing 
-        # queries like 'mits deans' to match the generic 'What is MITS?' FAQ.
+
+    from app.core.security import get_student_email_from_request
+    chatbot_user_id = get_student_email_from_request(req) or (request.student_email.strip().lower() if request.student_email else None)
 
     async def event_generator():
         import time
@@ -354,7 +483,7 @@ async def chat_stream(
         intent = "general"  # default; overwritten after classify_intent
         
         # ── Fast-path for greetings ──────────────────────────────
-        generic_ans = get_generic_response(request.question)
+        generic_ans = get_generic_response(clean_question)
         if generic_ans:
             import asyncio
             # Stream word by word with proper spaces
@@ -380,7 +509,7 @@ async def chat_stream(
             yield "data: [DONE]\n\n"
             return
 
-        with trace_stream(name="chat-stream", session_id=request.session_id, user_input={"question": request.question}) as trace:
+        with trace_stream(name="chat-stream", session_id=request.session_id, user_input={"question": request.question, "clean_question": clean_question}) as trace:
             if faq:
                 import asyncio
                 full_text = faq.answer
@@ -412,30 +541,151 @@ async def chat_stream(
                 yield "data: [DONE]\n\n"
                 return
 
-
             # ── Full RAG pipeline for streaming ─────────────────
-            with trace_span(trace, name="query-rewrite", span_input=request.question) as span:
+            with trace_span(trace, name="query-rewrite", span_input=clean_question) as span:
                 from app.services.query_rewriter import rewrite_query
                 from app.services.intent_router import classify_intent
-                intent_result = classify_intent(request.question)
+                intent_result = classify_intent(clean_question)
                 intent = intent_result.get("intent", "general")
 
+                # ── MITS NbN Portal Tool Calling & Status Stream ──────────
+                if intent_result.get("is_personal_nbn"):
+                    import asyncio
+                    from app.services.chatbot_tools import execute_nbn_tool
+                    from app.services.llm_service import generate_nbn_response_stream, _clean_answer_text
+                    from app.services.memory import get_session_context, format_memory_for_prompt, save_turn
+
+                    tool_name = intent_result.get("nbn_tool") or "get_application_history"
+                    tool_result = await execute_nbn_tool(
+                        tool_name=tool_name,
+                        chatbot_user_id=chatbot_user_id,
+                        db=db,
+                        session_id=request.session_id,
+                        pending_query=request.question,
+                    )
+
+                    if tool_result.get("requires_auth"):
+                        msg = (
+                            "🔒 **Student Login Required**\n\n"
+                            "To check your live application status on the MITS NbN Portal, please log in with your student account first using the **Student Sign In** button above."
+                        )
+                        words = msg.split(" ")
+                        for i, word in enumerate(words):
+                            await asyncio.sleep(0.008)
+                            token = word if i == len(words) - 1 else word + " "
+                            safe_token = token.replace("\n", "\\n")
+                            yield f"data: {safe_token}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                    if tool_result.get("requires_nbn_link"):
+                        auth_url = tool_result.get("auth_url", "/api/auth/nbn/authorize")
+                        msg = (
+                            "🔗 **Connect Your MITS NbN Account**\n\n"
+                            "To view your personal application records (No-Dues, NOC, and Bonafide certificates), "
+                            "please connect your chatbot account with your **MITS NbN Portal** account.\n\n"
+                            f"👉 **[Connect MITS NbN Account]({auth_url})**\n\n"
+                            "*(Account linking happens once. After clicking Allow, your application status will be accessible directly in chat.)*"
+                        )
+                        words = msg.split(" ")
+                        for i, word in enumerate(words):
+                            await asyncio.sleep(0.008)
+                            token = word if i == len(words) - 1 else word + " "
+                            safe_token = token.replace("\n", "\\n")
+                            yield f"data: {safe_token}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                    if tool_result.get("error"):
+                        err_msg = (
+                            f"⚠️ **MITS NbN Portal Notice**\n\n"
+                            f"{tool_result.get('error')}\n\n"
+                            f"You can also check your applications directly on the [MITS NbN Portal](https://nbn.mitsgwalior.in)."
+                        )
+                        words = err_msg.split(" ")
+                        for i, word in enumerate(words):
+                            await asyncio.sleep(0.008)
+                            token = word if i == len(words) - 1 else word + " "
+                            safe_token = token.replace("\n", "\\n")
+                            yield f"data: {safe_token}\n\n"
+                        yield "data: [DONE]\n\n"
+                        return
+
+                    # Live NbN data retrieved successfully
+                    nbn_data = tool_result.get("data", {})
+                    memory_ctx = await get_session_context(request.session_id or "")
+                    memory_context = format_memory_for_prompt(memory_ctx)
+
+                    context_chunks = []
+                    if intent_result.get("is_mixed"):
+                        try:
+                            store = get_pgvector_store()
+                            emb = await generate_embedding(clean_question)
+                            context_chunks = await store.hybrid_search(
+                                db=db,
+                                query=clean_question,
+                                query_embedding=emb,
+                                top_k=4,
+                                category="noc",
+                            )
+                        except Exception as e:
+                            logger.warning(f"Could not retrieve RAG chunks for mixed query: {e}")
+
+                    full_text = ""
+                    async for token in generate_nbn_response_stream(
+                        question=clean_question,
+                        nbn_data=nbn_data,
+                        context_chunks=context_chunks if context_chunks else None,
+                        memory_context=memory_context,
+                    ):
+                        full_text += token
+                        safe_token = token.replace("\n", "\\n")
+                        yield f"data: {safe_token}\n\n"
+
+                    yield "data: [DONE]\n\n"
+
+                    clean_ans = _clean_answer_text(full_text)
+                    if request.session_id:
+                        await save_turn(request.session_id, request.question, clean_ans[:400])
+
+                    active_model = getattr(settings, "GROQ_MODEL", "qwen/qwen3.8-27b")
+                    history = ChatHistory(
+                        session_id=request.session_id or str(uuid.uuid4()),
+                        question=request.question,
+                        answer=clean_ans[:10000],
+                        intent=intent,
+                        model_used=active_model,
+                        confidence=0.98,
+                        citations=[{
+                            "id": "nbn-api",
+                            "title": "MITS NbN Portal (Live API)",
+                            "filename": "MITS NbN Live Application Records",
+                            "source_type": "nbn_api",
+                            "trust_score": 1.0,
+                        }],
+                    )
+                    db.add(history)
+                    await db.commit()
+                    return
+
                 # Step 0: Expand vague short queries BEFORE rewriting
-                # e.g. "mits" → "Madhav Institute of Technology and Science MITS Gwalior overview..."
-                # e.g. "library" → "MITS Gwalior central library books digital resources facilities"
-                expanded_query = expand_vague_query(request.question)
-                if expanded_query != request.question:
-                    logger.info(f"Query expanded: '{request.question}' → '{expanded_query}'")
+                expanded_query = expand_vague_query(clean_question)
+                if expanded_query != clean_question:
+                    logger.info(f"Query expanded: '{clean_question}' → '{expanded_query}'")
 
                 # Step 1: LLM-based rewrite or Multi-Query Generation
                 from app.services.query_rewriter import rewrite_query, generate_multi_queries
-                if expanded_query == request.question:
-                    # If not a short query, generate 3 variations for better recall
-                    multi_queries = await generate_multi_queries(request.question)
-                    rewritten_query = multi_queries[0] if multi_queries else request.question
+                if expanded_query == clean_question:
+                    # If not a short query, generate variations for better recall
+                    multi_queries = await generate_multi_queries(clean_question)
+                    if retrieval_enriched and retrieval_enriched not in multi_queries:
+                        multi_queries.append(retrieval_enriched)
+                    rewritten_query = multi_queries[0] if multi_queries else clean_question
                 else:
                     rewritten_query = expanded_query
-                    multi_queries = [expanded_query]
+                    multi_queries = [clean_question, expanded_query] if clean_question != expanded_query else [expanded_query]
+                    if retrieval_enriched and retrieval_enriched not in multi_queries:
+                        multi_queries.append(retrieval_enriched)
 
                 if span:
                     span.end(output={"queries_generated": multi_queries, "intent": intent})
@@ -456,9 +706,10 @@ async def chat_stream(
                         category=category_filter,
                     )
 
-                # Search all queries concurrently
-                search_tasks = [search_for_query(q) for q in multi_queries]
-                search_results = await asyncio.gather(*search_tasks)
+                # Search all queries sequentially (AsyncSession does not allow concurrent operations on the same session)
+                search_results = []
+                for q in multi_queries:
+                    search_results.append(await search_for_query(q))
                 
                 # Deduplicate chunks by ID, keeping the highest RRF score
                 unique_chunks = {}
@@ -479,11 +730,11 @@ async def chat_stream(
                     })
 
             # Rerank to get the best RERANK_TOP_K chunks
-            with trace_span(trace, name="rerank", span_input=request.question) as span:
+            with trace_span(trace, name="rerank", span_input=clean_question) as span:
                 from app.services.reranker import rerank
                 if context_chunks:
                     context_chunks = rerank(
-                        question=request.question,
+                        question=clean_question,
                         candidates=context_chunks,
                         top_k=settings.RERANK_TOP_K,
                     )
@@ -494,14 +745,14 @@ async def chat_stream(
             from app.services.memory import get_session_context, format_memory_for_prompt
             memory_ctx = await get_session_context(request.session_id or "")
             memory_context = format_memory_for_prompt(memory_ctx)
-            prompt = build_rag_prompt(request.question, context_chunks, memory_context)
+            prompt = build_rag_prompt(clean_question, context_chunks, memory_context)
             
             # [OLLAMA — DISABLED] Originally: model=settings.OLLAMA_MODEL
             # [GROQ] Model used for streaming generation
             active_model = getattr(settings, "GROQ_MODEL", getattr(settings, "OLLAMA_MODEL", "qwen/qwen3.8-27b"))
             with trace_generation(trace, name="llm-generation", model=active_model, prompt=prompt) as gen:
                 full_text = ""
-                async for token in generate_response_stream(request.question, context_chunks, memory_context):
+                async for token in generate_response_stream(clean_question, context_chunks, memory_context):
                     full_text += token
                     # Escape newlines inside SSE data frame (SSE spec: each line is terminated by \n\n)
                     safe_token = token.replace("\n", "\\n")
@@ -516,8 +767,12 @@ async def chat_stream(
             # Parse the full streamed text to extract clean answer + confidence
             from app.services.llm_service import _parse_structured_output, _clean_answer_text
             parsed_stream = _parse_structured_output(full_text)
-            clean_answer = parsed_stream.get("answer", full_text)
+            raw_answer = parsed_stream.get("answer", full_text)
             parsed_conf = parsed_stream.get("confidence", 0.5)
+
+            # ── Post-NLP: Sanitization & Fallback Enrichment ─────
+            post_result = postprocess_response(raw_answer, intent, parsed_conf, nlp_info)
+            clean_answer = post_result["clean_answer"]
 
             # Save conversation turn to memory
             from app.services.memory import save_turn
@@ -537,17 +792,24 @@ async def chat_stream(
             history = ChatHistory(
                 session_id=request.session_id or str(uuid.uuid4()),
                 question=request.question,
-                answer=clean_answer[:2000],  # Store clean answer, not raw JSON
+                answer=clean_answer[:10000],  # Store complete clean answer, not raw JSON
                 intent=intent,
                 # [OLLAMA — DISABLED] Originally: model_used=settings.OLLAMA_MODEL,
                 # [GROQ] Record active Groq model
                 model_used=active_model,
                 confidence=calc_conf,
                 citations=[{
+                    "id": c.get("id", ""),
+                    "chunk_id": c.get("id", ""),
+                    "chunk_index": c.get("chunk_index", 0),
                     "title": c.get("filename", "Unknown"),
+                    "filename": c.get("filename", "Unknown"),
+                    "chunk_text": c.get("text") or c.get("chunk_text") or "",
+                    "category": c.get("category", ""),
                     "relevance_score": round(c.get("rerank_score", c.get("score", 0)), 3),
                     "source_type": c.get("source_type", ""),
-                } for c in context_chunks],
+                    "trust_score": float(c.get("trust_score", 0.5)),
+                } for c in context_chunks[:8]],
                 response_time_ms=elapsed,
             )
             db.add(history)
@@ -555,7 +817,16 @@ async def chat_stream(
 
             yield "data: [DONE]\n\n"
 
-    return StreamingResponse(event_generator(), media_type="text/event-stream")
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+            "Content-Type": "text/event-stream; charset=utf-8",
+        },
+    )
 
 
 @router.post("/{chat_id}/feedback")
@@ -638,3 +909,80 @@ async def submit_feedback(
         msg = "Sorry this didn't help. We've logged this for review and will improve the answer."
 
     return FeedbackResponse(status="ok", message=msg, suggestions_enabled=suggestions_enabled)
+
+
+# ── Student Authentication & History Endpoints ───────────
+
+@router.post("/auth/student/google")
+@router.post("/auth/google")
+async def student_google_login(body: GoogleVerifyRequest):
+    """
+    Verify student Google OAuth ID token.
+    Allows normal students with any Google account (@gmail.com or @mitsgwalior.in) to log in.
+    """
+    credential = body.credential.strip()
+    if not credential:
+        raise HTTPException(status_code=400, detail="Missing Google credential")
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"id_token": credential},
+            )
+            if resp.status_code != 200:
+                raise HTTPException(status_code=401, detail="Invalid Google token")
+            info = resp.json()
+
+        aud = info.get("aud")
+        if aud != settings.GOOGLE_CLIENT_ID:
+            raise HTTPException(status_code=401, detail="Google Client ID mismatch")
+
+        email = info.get("email", "").lower()
+        if not email:
+            raise HTTPException(status_code=401, detail="Email not found in Google account")
+
+        user_info = {
+            "email": email,
+            "name": info.get("name", email.split("@")[0]),
+            "picture": info.get("picture", ""),
+            "role": "student",
+            "is_mits_student": email.endswith("@mitsgwalior.in"),
+        }
+
+        # Issue student JWT token for persistence
+        token = create_access_token(
+            data={"sub": email, "role": "student", "name": user_info["name"]}
+        )
+
+        return {
+            "status": "success",
+            "token": token,
+            "user": user_info,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Student Google auth error: {e}")
+        raise HTTPException(status_code=500, detail=f"Authentication failed: {str(e)}")
+
+
+@router.get("/history/{session_id}")
+async def get_session_history(session_id: str, db: AsyncSession = Depends(get_db)):
+    """Fetch chat history turns for a student's session."""
+    result = await db.execute(
+        select(ChatHistory)
+        .where(ChatHistory.session_id == session_id)
+        .order_by(ChatHistory.created_at.asc())
+    )
+    rows = result.scalars().all()
+    return [
+        {
+            "id": r.id,
+            "question": r.question,
+            "answer": r.answer,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in rows
+    ]
+

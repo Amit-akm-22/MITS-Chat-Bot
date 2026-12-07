@@ -15,15 +15,15 @@ logger = logging.getLogger(__name__)
 # ── URL-based Classification Rules ───────────────────────
 URL_CATEGORY_MAP = [
     (r"/placement|/tnp|/training", "placement"),
-    (r"/admission|/counsell", "admissions"),
+    (r"/admission|/counsell|/fee", "admissions"),
     (r"/hostel|/mess|/accommodation", "hostel"),
-    (r"/department|/dept|/faculty", "academic"),
-    (r"/exam|/result|/syllabus|/academic", "academics"),
+    (r"/faculty|/faculty-profile", "faculty"),
+    (r"/department|/dept|/exam|/result|/syllabus|/academic", "academics"),
     (r"/scholarship|/freeship", "scholarship"),
     (r"/notice|/circular|/announcement", "notices"),
     (r"/library", "library"),
     (r"/noc|/bonafide|/certificate", "noc"),
-    (r"/about|/administration|/director|/dean", "about"),
+    (r"/about|/administration|/director|/dean", "general"),
     (r"/research|/publication", "research"),
     (r"/event|/workshop|/seminar", "events"),
 ]
@@ -112,10 +112,11 @@ def _classify_from_content(text: str) -> str:
     """Fallback classification using content keywords."""
     keyword_scores = {
         "placement": ["placement", "company", "package", "recruit", "ctc"],
-        "admissions": ["admission", "cutoff", "eligibility", "counselling"],
+        "admissions": ["admission", "cutoff", "eligibility", "counselling", "fee", "fees", "tuition"],
         "academics": ["syllabus", "exam", "result", "semester", "attendance"],
         "hostel": ["hostel", "mess", "warden", "room allotment"],
         "scholarship": ["scholarship", "freeship", "fee waiver"],
+        "faculty": ["professor", "faculty", "hod", "dean", "teacher"],
     }
 
     best = "general"

@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network } from "lucide-react";
+import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network, Award } from "lucide-react";
 import { AdminLogin } from "@/components/admin/AdminLogin";
 import { AnalyticsPanel } from "@/components/admin/AnalyticsPanel";
 import { ChatHistoryPanel } from "@/components/admin/ChatHistoryPanel";
@@ -10,15 +10,37 @@ import { KnowledgeManager } from "@/components/admin/KnowledgeManager";
 import { KnowledgeGraphPanel } from "@/components/admin/KnowledgeGraphPanel";
 import { FAQManager } from "@/components/admin/FAQManager";
 import { SandboxPanel } from "@/components/admin/SandboxPanel";
+import { RagasAnalyticsPanel } from "@/components/admin/RagasAnalyticsPanel";
 
 export default function AdminDashboard() {
   const [token, setToken] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
-  const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "sandbox" | "langfuse">("analytics");
+  const [oauthError, setOauthError] = useState<string | null>(null);
+  const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "ragas" | "sandbox" | "langfuse">("analytics");
 
   useEffect(() => {
-    const storedToken = localStorage.getItem("admin_token");
-    if (storedToken) setToken(storedToken);
+    // Check if token or error was passed in URL query (e.g. from Google OAuth callback)
+    if (typeof window !== "undefined") {
+      const urlParams = new URLSearchParams(window.location.search);
+      const urlToken = urlParams.get("token");
+      const urlErr = urlParams.get("error");
+
+      if (urlToken) {
+        localStorage.setItem("admin_token", urlToken);
+        setToken(urlToken);
+        setSessionExpired(false);
+        setOauthError(null);
+        window.history.replaceState({}, document.title, window.location.pathname);
+      } else {
+        const storedToken = localStorage.getItem("admin_token");
+        if (storedToken) setToken(storedToken);
+      }
+
+      if (urlErr) {
+        setOauthError(urlErr);
+        window.history.replaceState({}, document.title, window.location.pathname);
+      }
+    }
 
     // Global interceptor for 401 Unauthorized (Session Expired)
     const originalFetch = window.fetch;
@@ -52,7 +74,10 @@ export default function AdminDashboard() {
             <span className="font-semibold text-sm">Your secure session has expired. Please log in again.</span>
           </div>
         )}
-        <AdminLogin onLogin={(t) => { setToken(t); setSessionExpired(false); }} />
+        <AdminLogin 
+          initialError={oauthError || undefined}
+          onLogin={(t) => { setToken(t); setSessionExpired(false); setOauthError(null); }} 
+        />
       </div>
     );
   }
@@ -137,6 +162,18 @@ export default function AdminDashboard() {
           </button>
 
           <button
+            onClick={() => setActiveTab("ragas")}
+            className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${
+              activeTab === "ragas" 
+                ? "bg-indigo-600/10 text-indigo-400 border border-indigo-500/20 shadow-[0_0_15px_rgba(99,102,241,0.1)]" 
+                : "hover:bg-white/5 hover:text-white border border-transparent"
+            }`}
+          >
+            <Award className={`w-5 h-5 ${activeTab === "ragas" ? "text-indigo-400" : "text-slate-400"}`} />
+            <span className="font-semibold text-sm">RAGAS Analytics</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab("faqs")}
             className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${
               activeTab === "faqs" 
@@ -205,6 +242,7 @@ export default function AdminDashboard() {
               {activeTab === "knowledge" && "Knowledge Management"}
               {activeTab === "graph" && "Knowledge Graph Analytics"}
               {activeTab === "faqs" && "FAQ Database"}
+              {activeTab === "ragas" && "RAGAS AI Quality Gates & Benchmarks"}
               {activeTab === "sandbox" && "Test AI Sandbox"}
               {activeTab === "langfuse" && "Langfuse Analytics"}
             </h2>
@@ -231,6 +269,7 @@ export default function AdminDashboard() {
               {activeTab === "knowledge" && <KnowledgeManager token={token} />}
               {activeTab === "graph" && <KnowledgeGraphPanel token={token} />}
               {activeTab === "faqs" && <FAQManager token={token} />}
+              {activeTab === "ragas" && <RagasAnalyticsPanel token={token} />}
               {activeTab === "sandbox" && <SandboxPanel />}
               {activeTab === "langfuse" && (
                 <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col h-[calc(100vh-12rem)]">

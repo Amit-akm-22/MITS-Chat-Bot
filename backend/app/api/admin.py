@@ -8,12 +8,14 @@ import httpx
 from typing import List, Optional
 from pydantic import BaseModel
 from fastapi import APIRouter, Depends, HTTPException, status, BackgroundTasks, UploadFile, File
+from fastapi.responses import RedirectResponse
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc, text, delete
+from sqlalchemy import select, func, desc, text, delete, or_
 
 from app.models.schemas import (
-    TokenResponse, FAQCreate, FAQUpdate, FAQResponse, AnalyticsOverview
+    TokenResponse, FAQCreate, FAQUpdate, FAQResponse, AnalyticsOverview,
+    GoogleVerifyRequest, GoogleAuthResponse
 )
 from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk
 from app.core.security import create_access_token, authenticate_admin
@@ -53,6 +55,200 @@ async def login(form_data: OAuth2PasswordRequestForm = Depends()):
 
     access_token = create_access_token(data={"sub": settings.ADMIN_USERNAME})
     return {"access_token": access_token, "token_type": "bearer"}
+
+
+# ── Google OAuth Endpoints ───────────────────────────────
+
+@router.get("/auth/google/config")
+async def get_google_oauth_config():
+    """Returns Google Client ID and direct OAuth entrypoint."""
+    return {
+        "client_id": settings.GOOGLE_CLIENT_ID,
+        "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+        "login_url": "/api/admin/auth/google/login",
+    }
+
+
+@router.post("/auth/google/verify", response_model=GoogleAuthResponse)
+async def verify_google_credential(body: GoogleVerifyRequest):
+    """
+    Verify Google Identity Services (GIS) ID token credential from frontend.
+    Validates token via Google's tokeninfo endpoint, checks audience & verified email,
+    and returns a system access_token.
+    """
+    credential = body.credential.strip()
+    if not credential:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Missing Google credential",
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=15) as client:
+            resp = await client.get(
+                "https://oauth2.googleapis.com/tokeninfo",
+                params={"id_token": credential},
+            )
+            if resp.status_code != 200:
+                logger.error(f"Google tokeninfo error: {resp.text}")
+                raise HTTPException(
+                    status_code=status.HTTP_401_UNAUTHORIZED,
+                    detail="Invalid Google credential token",
+                )
+            info = resp.json()
+
+        # Validate Audience (Client ID)
+        aud = info.get("aud")
+        if aud != settings.GOOGLE_CLIENT_ID:
+            logger.warning(f"Google OAuth client_id mismatch: aud={aud} vs {settings.GOOGLE_CLIENT_ID}")
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google Client ID mismatch",
+            )
+
+        email = info.get("email", "").lower()
+        email_verified = info.get("email_verified") in (True, "true", "True", 1, "1")
+        if not email or not email_verified:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="Google email is not verified",
+            )
+
+        # Check allowed emails whitelist if configured
+        allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
+        if allowed and email not in allowed:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Email '{email}' is not authorized for admin access",
+            )
+
+        # Create system JWT token with sub=ADMIN_USERNAME for full admin access
+        user_info = {
+            "email": email,
+            "name": info.get("name", email.split("@")[0]),
+            "picture": info.get("picture", ""),
+        }
+        access_token = create_access_token(
+            data={
+                "sub": settings.ADMIN_USERNAME,
+                "email": email,
+                "name": user_info["name"],
+                "picture": user_info["picture"],
+                "auth_provider": "google",
+            }
+        )
+
+        return {
+            "access_token": access_token,
+            "token_type": "bearer",
+            "user": user_info,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"Google auth verification failed: {e}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Failed to authenticate with Google: {str(e)}",
+        )
+
+
+@router.get("/auth/google/login")
+async def google_oauth_login():
+    """Redirects the browser to Google's OAuth 2.0 authorization screen."""
+    from urllib.parse import urlencode
+
+    params = {
+        "client_id": settings.GOOGLE_CLIENT_ID,
+        "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+        "response_type": "code",
+        "scope": "openid email profile",
+        "access_type": "offline",
+        "prompt": "select_account",
+    }
+    google_url = f"https://accounts.google.com/o/oauth2/v2/auth?{urlencode(params)}"
+    return RedirectResponse(url=google_url, status_code=status.HTTP_307_TEMPORARY_REDIRECT)
+
+
+@router.get("/auth/google/callback")
+async def google_oauth_callback(code: Optional[str] = None, error: Optional[str] = None):
+    """
+    Google OAuth 2.0 callback endpoint.
+    Exchanges code for tokens, verifies the user, issues a JWT token,
+    and redirects back to the frontend admin dashboard.
+    """
+    if error or not code:
+        err_msg = error or "Authorization code missing"
+        logger.error(f"Google OAuth callback error: {err_msg}")
+        return RedirectResponse(
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error={err_msg}",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
+    try:
+        async with httpx.AsyncClient(timeout=20) as client:
+            token_resp = await client.post(
+                "https://oauth2.googleapis.com/token",
+                data={
+                    "code": code,
+                    "client_id": settings.GOOGLE_CLIENT_ID,
+                    "client_secret": settings.GOOGLE_CLIENT_SECRET,
+                    "redirect_uri": settings.GOOGLE_REDIRECT_URI,
+                    "grant_type": "authorization_code",
+                },
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            if token_resp.status_code != 200:
+                logger.error(f"Google token exchange failed: {token_resp.text}")
+                return RedirectResponse(
+                    url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=token_exchange_failed",
+                    status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+                )
+            token_data = token_resp.json()
+            google_access_token = token_data.get("access_token")
+
+            # Fetch user profile
+            user_resp = await client.get(
+                "https://www.googleapis.com/oauth2/v3/userinfo",
+                headers={"Authorization": f"Bearer {google_access_token}"},
+            )
+            if user_resp.status_code != 200:
+                logger.error(f"Failed to fetch Google userinfo: {user_resp.text}")
+                return RedirectResponse(
+                    url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=userinfo_failed",
+                    status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+                )
+            user_info = user_resp.json()
+
+        email = user_info.get("email", "").lower()
+        allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
+        if allowed and email not in allowed:
+            return RedirectResponse(
+                url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=unauthorized_email",
+                status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            )
+
+        access_token = create_access_token(
+            data={
+                "sub": settings.ADMIN_USERNAME,
+                "email": email,
+                "name": user_info.get("name", "Admin"),
+                "picture": user_info.get("picture", ""),
+                "auth_provider": "google",
+            }
+        )
+
+        return RedirectResponse(
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?token={access_token}",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+    except Exception as e:
+        logger.error(f"Google OAuth callback exception: {e}")
+        return RedirectResponse(
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=server_error",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
 
 
 # ── Analytics ────────────────────────────────────────────
@@ -113,9 +309,9 @@ async def get_analytics(
             "id": c.id,
             "question": c.question,
             "answer": c.answer[:200] + "..." if len(c.answer) > 200 else c.answer,
-            "intent": c.intent,
-            "confidence": c.confidence,
-            "response_time_ms": c.response_time_ms,
+            "intent": c.intent or "general",
+            "confidence": float(c.confidence or 0.0),
+            "response_time_ms": int(c.response_time_ms or 0),
             "was_helpful": c.was_helpful,
             "created_at": c.created_at
         } for c in recent_res.scalars().all()
@@ -218,9 +414,94 @@ async def get_all_chats(
                 "response_time_ms": c.response_time_ms,
                 "was_helpful": c.was_helpful,
                 "created_at": c.created_at,
-                "session_id": c.session_id
+                "session_id": c.session_id,
+                "citations": c.citations or [],
+                "chunks_count": len(c.citations or []),
             } for c in chats
         ]
+    }
+
+
+@router.get("/chats/{chat_id}/chunks")
+async def get_chat_chunks(
+    chat_id: str,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin)
+):
+    """
+    Get the top source chunks (up to 8) used by the chatbot for this query.
+    If full chunk texts are already stored in citations JSON, returns them directly.
+    Otherwise reconstructs the chunks using hybrid retrieval + reranker and persists them.
+    """
+    result = await db.execute(select(ChatHistory).where(ChatHistory.id == chat_id))
+    chat = result.scalar_one_or_none()
+    if not chat:
+        raise HTTPException(status_code=404, detail="Chat interaction not found")
+        
+    citations = chat.citations or []
+    has_text = any(bool(c.get("chunk_text") or c.get("text")) for c in citations if isinstance(c, dict))
+    if has_text:
+        return {
+            "chat_id": chat.id,
+            "question": chat.question,
+            "chunks_count": len(citations),
+            "chunks": citations
+        }
+        
+    # Reconstruct chunks for this question
+    try:
+        from app.services.embeddings import generate_embedding
+        from app.services.pgvector_store import get_pgvector_store
+        from app.services.reranker import rerank
+        settings = get_settings()
+        store = get_pgvector_store()
+        
+        emb = await generate_embedding(chat.question)
+        category_filter = chat.intent if chat.intent not in ("general", "greeting", "out_of_scope", None) else None
+        results = await store.hybrid_search(
+            db=db,
+            query=chat.question,
+            query_embedding=emb,
+            top_k=settings.RETRIEVAL_TOP_K,
+            category=category_filter
+        )
+        if results:
+            reranked = rerank(
+                question=chat.question,
+                candidates=results,
+                top_k=settings.RERANK_TOP_K
+            )
+            reconstructed_chunks = [
+                {
+                    "id": ch.get("id", ""),
+                    "chunk_id": ch.get("id", ""),
+                    "chunk_index": ch.get("chunk_index", 0),
+                    "title": ch.get("filename", "Unknown Document"),
+                    "filename": ch.get("filename", "Unknown Document"),
+                    "chunk_text": ch.get("text", ""),
+                    "category": ch.get("category", ""),
+                    "relevance_score": round(ch.get("rerank_score", ch.get("score", 0)), 3),
+                    "source_type": ch.get("source_type", "uploaded"),
+                    "trust_score": float(ch.get("trust_score", 0.5)),
+                }
+                for ch in reranked
+            ]
+            chat.citations = reconstructed_chunks
+            await db.commit()
+            return {
+                "chat_id": chat.id,
+                "question": chat.question,
+                "chunks_count": len(reconstructed_chunks),
+                "chunks": reconstructed_chunks
+            }
+    except Exception as e:
+        logger.warning(f"Failed to reconstruct chunks for chat {chat_id}: {e}")
+        
+    return {
+        "chat_id": chat.id,
+        "question": chat.question,
+        "chunks_count": len(citations),
+        "chunks": citations
     }
 
 
@@ -272,6 +553,101 @@ async def list_documents(
     ]
 
 
+@router.get("/documents/search")
+async def search_documents_and_chunks(
+    q: str,
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin)
+):
+    """
+    Search across document filenames, categories, and chunk text contents simultaneously.
+    Returns grouped results: documents with their matching chunk details.
+    """
+    cleaned_q = q.strip()
+    if not cleaned_q:
+        return {"query": "", "total_documents": 0, "total_chunks": 0, "documents": []}
+
+    search_pattern = f"%{cleaned_q}%"
+
+    # 1. Matching chunks with their parent document
+    chunk_stmt = (
+        select(
+            DocumentChunk.id.label("chunk_id"),
+            DocumentChunk.chunk_index,
+            DocumentChunk.chunk_text,
+            Document.id.label("doc_id"),
+            Document.filename,
+            Document.category,
+            Document.chunk_count,
+            Document.uploaded_at,
+        )
+        .join(Document, DocumentChunk.document_id == Document.id)
+        .where(DocumentChunk.chunk_text.ilike(search_pattern))
+        .order_by(Document.filename, DocumentChunk.chunk_index)
+        .limit(limit)
+    )
+    chunk_res = await db.execute(chunk_stmt)
+    chunk_rows = chunk_res.fetchall()
+
+    # 2. Matching documents by filename or category
+    doc_stmt = (
+        select(Document)
+        .where(
+            or_(
+                Document.filename.ilike(search_pattern),
+                Document.category.ilike(search_pattern),
+            )
+        )
+        .order_by(Document.filename)
+        .limit(50)
+    )
+    doc_res = await db.execute(doc_stmt)
+    doc_rows = doc_res.scalars().all()
+
+    grouped = {}
+    for r in chunk_rows:
+        d_id = str(r.doc_id)
+        if d_id not in grouped:
+            grouped[d_id] = {
+                "id": d_id,
+                "filename": r.filename,
+                "category": r.category,
+                "chunk_count": r.chunk_count,
+                "created_at": r.uploaded_at.isoformat() if r.uploaded_at else "",
+                "matched_chunks": [],
+            }
+        grouped[d_id]["matched_chunks"].append({
+            "id": str(r.chunk_id),
+            "chunk_index": r.chunk_index,
+            "content": r.chunk_text,
+            "token_count": len(r.chunk_text.split()),
+        })
+
+    for d in doc_rows:
+        d_id = str(d.id)
+        if d_id not in grouped:
+            grouped[d_id] = {
+                "id": d_id,
+                "filename": d.filename,
+                "category": d.category,
+                "chunk_count": d.chunk_count,
+                "created_at": d.uploaded_at.isoformat() if d.uploaded_at else "",
+                "matched_chunks": [],
+            }
+
+    docs_list = list(grouped.values())
+    total_matched_chunks = sum(len(d["matched_chunks"]) for d in docs_list)
+
+    return {
+        "query": cleaned_q,
+        "total_documents": len(docs_list),
+        "total_chunks": total_matched_chunks,
+        "documents": docs_list,
+    }
+
+
+
 @router.delete("/documents/{doc_id}")
 async def delete_document(
     doc_id: str,
@@ -312,7 +688,88 @@ async def list_document_chunks(
     ]
 
 
+class ChunkUpdateRequest(BaseModel):
+    content: str
+
+
+@router.patch("/chunks/{chunk_id}")
+async def update_chunk(
+    chunk_id: str,
+    body: ChunkUpdateRequest,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin),
+):
+    """
+    Edit a document chunk's text and automatically re-run the embedding pipeline.
+
+    Steps performed on save (no code changes needed):
+      1. Update chunk_text in the database.
+      2. Re-embed the new text via Ollama (nomic-embed-text, 768-dim).
+      3. Store the fresh vector in pgvector (overwrites old embedding).
+      4. Invalidate the semantic response cache so stale answers aren't served.
+
+    Returns the updated chunk details including new token count.
+    """
+    new_text = body.content.strip()
+    if not new_text:
+        raise HTTPException(status_code=400, detail="Chunk content cannot be empty.")
+
+    # 1. Fetch the existing chunk
+    chunk = await db.get(DocumentChunk, chunk_id)
+    if not chunk:
+        raise HTTPException(status_code=404, detail="Chunk not found.")
+
+    old_text = chunk.chunk_text
+
+    # 2. Update text in DB
+    chunk.chunk_text = new_text
+    await db.flush()
+
+    # 3. Re-embed with Ollama pipeline (synchronous inside async context)
+    try:
+        from app.services.embeddings import generate_embedding
+        new_embedding = await generate_embedding(new_text)
+        chunk.embedding = new_embedding
+        logger.info(
+            f"Chunk {chunk_id} re-embedded | "
+            f"old_tokens={len(old_text.split())} new_tokens={len(new_text.split())}"
+        )
+    except Exception as e:
+        # If embedding fails, still save the text but log the error
+        logger.error(f"Re-embedding chunk {chunk_id} failed: {e}. Text saved without vector update.")
+        await db.commit()
+        return {
+            "id": chunk.id,
+            "chunk_index": chunk.chunk_index,
+            "content": chunk.chunk_text,
+            "token_count": len(new_text.split()),
+            "embedding_updated": False,
+            "warning": "Text saved but vector re-embedding failed. Search may be temporarily stale.",
+        }
+
+    # 4. Commit to DB (text + vector updated atomically)
+    await db.commit()
+
+    # 5. Invalidate semantic cache so stale responses are cleared immediately
+    try:
+        from app.services.cache_service import invalidate_cache
+        await invalidate_cache()
+        logger.info(f"Semantic cache invalidated after chunk {chunk_id} edit.")
+    except Exception as e:
+        logger.warning(f"Cache invalidation failed after chunk edit: {e}")
+
+    return {
+        "id": chunk.id,
+        "chunk_index": chunk.chunk_index,
+        "content": chunk.chunk_text,
+        "token_count": len(new_text.split()),
+        "embedding_updated": True,
+        "message": "Chunk text updated and vector re-embedded successfully. Pipeline is live.",
+    }
+
+
 # ── FAQ Management ───────────────────────────────────────
+
 
 
 @router.get("/faqs", response_model=list[FAQResponse])

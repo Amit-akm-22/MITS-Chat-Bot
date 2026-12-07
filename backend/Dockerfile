@@ -17,8 +17,6 @@ RUN pip install --no-cache-dir --upgrade pip
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Install Playwright Chromium browser (required by Crawl4AI for JS rendering)
-RUN playwright install chromium --with-deps
 
 # Create data directories (cached)
 RUN mkdir -p /app/data/documents /app/data/faiss_index

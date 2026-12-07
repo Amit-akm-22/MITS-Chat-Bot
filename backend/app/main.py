@@ -15,7 +15,7 @@ from fastapi.responses import JSONResponse
 from app.config import get_settings
 from app.core.logging_config import setup_logging
 from app.models.database import init_db
-from app.api import chat, documents, admin, health, graph_admin
+from app.api import chat, documents, admin, health, graph_admin, nbn_auth, ragas_admin
 
 settings = get_settings()
 setup_logging(settings.LOG_LEVEL)
@@ -172,7 +172,7 @@ app.add_middleware(
         "http://localhost:5173",
     ],
     allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept"],
     max_age=86400,
 )
@@ -202,16 +202,31 @@ async def add_timing_header(request: Request, call_next):
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
     logger.error(f"Unhandled error: {exc}", exc_info=True)
-    return JSONResponse(
+    response = JSONResponse(
         status_code=500,
         content={"detail": "An internal error occurred. Please try again."},
     )
+    origin = request.headers.get("origin")
+    allowed_origins = [
+        "https://chatbot.mitsgwalior.in",
+        "http://localhost:3000",
+        "http://localhost:3100",
+        "http://localhost:5173",
+    ]
+    if origin in allowed_origins:
+        response.headers["Access-Control-Allow-Origin"] = origin
+        response.headers["Access-Control-Allow-Credentials"] = "true"
+        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, Accept"
+        response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+    return response
 
 
 # ── Register routers ────────────────────────────────────
 app.include_router(chat.router)
+app.include_router(nbn_auth.router)
 app.include_router(documents.router)
 app.include_router(admin.router)
+app.include_router(ragas_admin.router)
 app.include_router(graph_admin.router)
 app.include_router(health.router)
 

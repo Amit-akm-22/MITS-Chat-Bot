@@ -7,9 +7,8 @@ services:
       POSTGRES_DB: mits_chatbot
       POSTGRES_USER: mits
       POSTGRES_PASSWORD: mits_password
-    # No host port mapping to avoid conflict with host PostgreSQL
-    # ports:
-    #   - "5432:5432"
+    ports:
+      - "5433:5432"
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
@@ -50,6 +49,7 @@ services:
       - ./backend/.env
     volumes:
       - ./data:/app/data
+      - ./backend/app:/app/app
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
     depends_on:
@@ -69,6 +69,7 @@ services:
       - ./backend/.env
     volumes:
       - ./data:/app/data
+      - ./backend/app:/app/app
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
     depends_on:

@@ -71,6 +71,11 @@ async def ingest_document(
     )
     final_category = category or classification["category"]
 
+    # Ensure the parent Document record in DB also has its category set
+    doc_record = await db.get(Document, document_id)
+    if doc_record and not doc_record.category:
+        doc_record.category = final_category
+
     # Step 3: Semantic chunking
     chunks = semantic_chunk(raw_text)
     if not chunks:
@@ -317,8 +322,9 @@ async def ingest_markdown_file(
         source:   Source identifier (e.g. 'manual_upload', 'seed_faqs')
         category: Knowledge category tag (e.g. 'admissions', 'placements')
     """
-    # 1. Semantic chunking
-    chunks = semantic_chunk(text)
+    # 1. Semantic chunking (use 5000 for golden knowledge so complete Q&As, faculty lists, lab lists, and tables stay atomic)
+    chunk_size = 5000 if source == "golden_knowledge_md" else None
+    chunks = semantic_chunk(text, max_chunk_size=chunk_size)
     if not chunks:
         return 0
     logger.info(f"Split curated knowledge '{filename}' into {len(chunks)} chunks")

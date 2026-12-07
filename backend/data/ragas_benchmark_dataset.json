@@ -1,0 +1,109 @@
+{
+  "dataset_version": "v2.0-verified-mits",
+  "last_updated": "2026-11-10",
+  "description": "Authoritative evaluation benchmark for MITS AI Assistant across all core institutional domains",
+  "samples": [
+    {
+      "id": "adm-01",
+      "category": "Admissions",
+      "question": "What is the admission process for B.Tech at MITS Gwalior?",
+      "ground_truth": "B.Tech admissions at MITS Gwalior are conducted primarily through JEE Main scores followed by Madhya Pradesh State (DTE MP) online counseling. Students participate in choice filling, document verification, seat allotment, and fee payment."
+    },
+    {
+      "id": "adm-02",
+      "category": "Admissions",
+      "question": "Does MITS offer Ph.D. admissions and doctoral fellowships?",
+      "ground_truth": "Yes. MITS Gwalior offers Ph.D. programs under the QIP (Quality Improvement Programme) scheme and is part of the AICTE Doctoral Fellowship (ADF) Scheme, providing financial fellowships to eligible scholars."
+    },
+    {
+      "id": "acad-01",
+      "category": "Academics",
+      "question": "What is the accreditation grade and university status of MITS Gwalior?",
+      "ground_truth": "MITS Gwalior is accredited by NAAC with an A++ Grade (the highest tier). In March 2024, the Ministry of Education, Government of India declared MITS an Institution Deemed to be University under a distinct category."
+    },
+    {
+      "id": "acad-02",
+      "category": "Academics",
+      "question": "What undergraduate engineering branches are offered at MITS?",
+      "ground_truth": "MITS offers B.Tech programs in Computer Science & Engineering (CSE), Information Technology (IT), Electronics & Communication (ECE), Electrical Engineering (EE), Mechanical Engineering (ME), Civil Engineering (CE), Chemical Engineering, and specialized CSE programs in AI/ML, Data Science, and Cybersecurity."
+    },
+    {
+      "id": "acad-03",
+      "category": "Academics",
+      "question": "Does MITS have an NPTEL Local Chapter and Drone training?",
+      "ground_truth": "Yes, MITS Gwalior hosts an active NPTEL Local Chapter enabling credit transfers for online certification courses, and operates a specialized Drone School and Aviation Training facility."
+    },
+    {
+      "id": "exam-01",
+      "category": "Examination",
+      "question": "What is the minimum attendance requirement to appear in semester exams at MITS?",
+      "ground_truth": "Students must maintain a minimum attendance of 75% in theory and practical classes across each semester to be eligible to appear in the end-semester examinations conducted by the autonomous examination cell."
+    },
+    {
+      "id": "exam-02",
+      "category": "Examination",
+      "question": "How are examinations conducted and evaluated under MITS autonomy?",
+      "ground_truth": "As an autonomous Deemed to be University, MITS conducts end-semester examinations through its dedicated Examination Cell with a 10-point SGPA/CGPA grading system, and provides online challenge scrutiny/revaluation via the examination portal."
+    },
+    {
+      "id": "place-01",
+      "category": "Placements",
+      "question": "What are the key placement statistics and top recruiters at MITS Gwalior?",
+      "ground_truth": "MITS maintains consistently high placement figures (over 650+ to 900+ offers annually between 2021 and 2025). Top recruiters include Amazon, Google, TCS, Infosys, Wipro, L&T, Cognizant, and Accenture."
+    },
+    {
+      "id": "place-02",
+      "category": "Placements",
+      "question": "How can students or recruiters contact the Training and Placement (T&P) Cell?",
+      "ground_truth": "The T&P Cell can be contacted through the official training portal at web.mitsgwalior.in/training-internship/placement-records. Placement brochures and policies are available on the official website."
+    },
+    {
+      "id": "cert-01",
+      "category": "Certificates",
+      "question": "How do I apply for a No Objection Certificate (NOC) at MITS?",
+      "ground_truth": "Students can apply for an NOC online through the MITS One Desk portal or the NbN / noc.mitsgwalior.in portal under student services. The application is reviewed and digitally approved by department heads and administration."
+    },
+    {
+      "id": "cert-02",
+      "category": "Certificates",
+      "question": "What is the procedure for obtaining a No-Dues clearance certificate?",
+      "ground_truth": "No-Dues clearance is processed online through the MITS student portal (NbN/One Desk). Students must obtain clearances from Library, Hostel, Accounts, Sports, and their respective Academic Departments prior to degree completion."
+    },
+    {
+      "id": "fee-01",
+      "category": "Fees",
+      "question": "How can students pay their semester fees and what payment modes are accepted?",
+      "ground_truth": "Semester fees at MITS Gwalior are paid online via the official institute student fee portal using net banking, UPI, debit/credit cards, or through bank challan as prescribed by the accounts department."
+    },
+    {
+      "id": "fee-02",
+      "category": "Fees",
+      "question": "What scholarships can eligible MITS students apply for?",
+      "ground_truth": "Eligible students can apply for the SC/ST/OBC Post-Matric Scholarship via MPTAASC, Gaon Ki Beti Yojana, Mukhyamantri Medhavi Vidyarthi Yojana (MMVY), and AICTE National Scholarships."
+    },
+    {
+      "id": "spell-01",
+      "category": "Spelling-Error",
+      "question": "how to aply for noc certficate in colege?",
+      "ground_truth": "You can apply for an NOC online through the MITS One Desk or NbN portal under student services. The application is processed digitally by the administration and department."
+    },
+    {
+      "id": "spell-02",
+      "category": "Spelling-Error",
+      "question": "what is the addmision proces for btech enginering?",
+      "ground_truth": "B.Tech admissions at MITS Gwalior are conducted primarily through JEE Main scores followed by Madhya Pradesh State (DTE MP) online counseling."
+    },
+    {
+      "id": "spell-03",
+      "category": "Spelling-Error",
+      "question": "plassments and highst packge details for cse",
+      "ground_truth": "MITS maintains high placement figures with recruiters like Amazon, Google, TCS, Infosys, and Cognizant, with top offers historically reaching 24+ LPA."
+    },
+    {
+      "id": "spell-04",
+      "category": "Spelling-Error",
+      "question": "minmum atendance requirment for semester exam",
+      "ground_truth": "Students must maintain a minimum attendance of 75% in theory and practical classes across each semester to be eligible for end-semester examinations."
+    }
+  ]
+}

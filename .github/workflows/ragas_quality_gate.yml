@@ -1,0 +1,69 @@
+name: RAGAS Quality Gate
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  ragas-evaluation:
+    name: Evaluate RAG Pipeline Quality Gates
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: "pip"
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r backend/requirements.txt
+          pip install ragas datasets || echo "Continuing with built-in evaluator"
+
+      - name: Start Services (PostgreSQL + pgvector & Redis)
+        run: |
+          docker compose up -d postgres redis
+          # Wait for healthy database
+          timeout 60s sh -c 'until docker exec mits-postgres pg_isready -U mits -d mits_chatbot; do sleep 2; done'
+
+      - name: Seed Golden Knowledge Base
+        run: |
+          cd backend
+          python scripts/seed_golden_knowledge.py
+
+      - name: Run RAGAS Benchmark Suite & Quality Gate
+        env:
+          DATABASE_URL: "postgresql+asyncpg://mits:mits_password@localhost:5433/mits_chatbot"
+          REDIS_URL: "redis://localhost:6379/0"
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+        run: |
+          cd backend
+          # Run evaluation with CI mode enabled:
+          # Returns exit code 1 if Faithfulness < 0.70, Answer Relevancy < 0.70,
+          # Context Precision < 0.60, Context Recall < 0.60, or Overall < 0.65
+          python scripts/evaluate.py \
+            --ci \
+            --limit 10 \
+            --min-faithfulness 0.70 \
+            --min-relevancy 0.70 \
+            --min-precision 0.60 \
+            --min-recall 0.60 \
+            --min-correctness 0.65 \
+            --min-overall 0.65 \
+            --export ragas_ci_report.json
+
+      - name: Upload Evaluation Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: ragas-eval-report
+          path: backend/ragas_ci_report.json

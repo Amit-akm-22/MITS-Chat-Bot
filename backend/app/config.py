@@ -61,7 +61,7 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "qwen/qwen3.8-27b"
     GROQ_ESCALATION_MODEL: str = "openai/gpt-oss-120b"
-    GROQ_TIMEOUT: int = 30
+    GROQ_TIMEOUT: int = 60
 
     # ── Embeddings ───────────────────────────────────────
     EMBEDDING_MODEL: str = "nomic-embed-text"   # used by Ollama (college GPU server)
@@ -104,6 +104,24 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-this-to-a-secure-random-string"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     CORS_ORIGINS: str = ""  # Comma-separated list of allowed frontend URLs (e.g. https://my-app.vercel.app)
+
+    # ── Google OAuth ─────────────────────────────────────
+    GOOGLE_CLIENT_ID: str = ""
+    GOOGLE_CLIENT_SECRET: str = ""
+    GOOGLE_REDIRECT_URI: str = "http://localhost:8100/api/admin/auth/google/callback"
+    GOOGLE_FRONTEND_REDIRECT: str = "http://localhost:3000/admin"
+    GOOGLE_ALLOWED_EMAILS: str = ""  # Comma-separated list; empty allows any authenticated Google user
+
+
+    # ── MITS NbN Portal OAuth & API ───────────────────────
+    NBN_BASE_URL: str = "https://nbn.mitsgwalior.in"
+    NBN_CLIENT_ID: str = ""
+    NBN_CLIENT_SECRET: str = ""
+    NBN_REDIRECT_URI: str = "http://localhost:8100/api/auth/nbn/callback"
+    NBN_FRONTEND_REDIRECT: str = "http://localhost:3000"
+    NBN_ENCRYPTION_KEY: str = ""  # 32-byte Fernet key or derived from SECRET_KEY
+    NBN_SCOPES: str = "profile:read no-dues:read noc:read bonafide:read"
+    NBN_REQUEST_TIMEOUT: int = 15
 
     # ── Rate Limiting ────────────────────────────────────
     RATE_LIMIT_REQUESTS: int = 30

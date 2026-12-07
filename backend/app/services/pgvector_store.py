@@ -11,7 +11,7 @@ from typing import Dict, List, Optional
 from datetime import datetime, timedelta
 
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, text, func, and_, or_
+from sqlalchemy import select, text, func, and_, or_, case
 import numpy as np
 
 from app.config import get_settings
@@ -26,6 +26,49 @@ _QUERY_STOPWORDS = {
     "this", "there", "their", "about", "tell", "give", "show", "message",
     "information", "details", "mits", "gwalior",
 }
+
+_PERSON_QUERY_STOPWORDS = {
+    "what", "who", "how", "where", "when", "why", "which", "tell", "explain",
+    "describe", "list", "show", "give", "can", "does", "is", "was", "are", "were",
+    "do", "me", "about", "the", "a", "an", "in", "at", "of", "for", "to", "from",
+    "mits", "gwalior", "faculty", "faculties", "professor", "prof", "dr", "doctor",
+    "mr", "mrs", "ms", "shri", "staff", "designation", "email", "contact",
+    "department", "dept", "information", "details", "profile", "sir", "madam",
+    "qualification", "fee", "fees", "structure", "admission", "admissions",
+    "placement", "placements", "hostel", "hostels", "scholarship", "scholarships",
+    "exam", "examination", "exams", "syllabus", "curriculum", "moodle", "ims",
+    "library", "sports", "club", "clubs", "bus", "transport", "canteen", "course",
+    "courses", "branch", "branches", "campus", "ranking", "naac", "nba", "nirf",
+    "antiragging", "gate", "cutoff", "result", "results", "attendance", "noc",
+    "nodues", "bonafide", "degrees", "degree", "btech", "mtech", "phd", "mba",
+    "mca", "ug", "pg", "college", "university", "institute", "teacher", "teachers",
+    # ── Contact-field keywords: strip these so "phone number of Nishant Jain"
+    # correctly extracts only ["nishant", "jain"] as name tokens ─────────────
+    "phone", "number", "mobile", "num", "no", "call", "cell", "landline",
+    "get", "find", "know", "need", "want", "please",
+}
+
+
+def _extract_person_name_tokens(query: str) -> Optional[List[str]]:
+    """
+    Extract person name tokens from a query if it refers to a person name.
+    Works for bare names ('nishant jain'), question prefixes ('who is atul chauhan'),
+    and expanded queries ('nishant jain MITS Gwalior faculty professor...').
+    Returns 1 to 3 name tokens (e.g. ['atul', 'chauhan']) or None.
+    """
+    import re
+    tokens = [
+        w for w in re.split(r"\W+", query.lower())
+        if w and w not in _PERSON_QUERY_STOPWORDS and len(w) >= 3 and w.isalpha()
+    ]
+    if 1 <= len(tokens) <= 3:
+        return tokens
+    return None
+
+
+def _looks_like_person_query(query: str) -> bool:
+    """Return True when the query contains an identifiable person/entity name."""
+    return _extract_person_name_tokens(query) is not None
 
 
 class PgVectorStore:
@@ -99,7 +142,9 @@ class PgVectorStore:
         )
 
         if category:
-            query = query.where(DocumentChunk.category == category)
+            query = query.where(
+                or_(DocumentChunk.category == category, DocumentChunk.source_type == "golden_knowledge")
+            )
 
         query = query.order_by(distance_expr).limit(top_k)
         result = await db.execute(query)
@@ -132,8 +177,19 @@ class PgVectorStore:
     ) -> List[Dict]:
         """
         PostgreSQL full-text search (BM25-style) using tsvector.
+
+        For person-name style queries (1-4 alpha words, no topic words) we use
+        websearch_to_tsquery with quoted phrase syntax so proper nouns are NOT
+        stemmed away by the English dictionary. E.g. 'nishant jain' becomes
+        the phrase tsquery '"nishant" & "jain"' rather than stemmed tokens.
         """
-        ts_query = func.plainto_tsquery("english", query)
+        # Choose tsquery function based on query type
+        if _looks_like_person_query(query):
+            # Quoted phrase: preserves names exactly without stemming
+            ts_query = func.websearch_to_tsquery("simple", f'"{query}"')
+        else:
+            ts_query = func.plainto_tsquery("english", query)
+
         # Include document metadata in the searchable text. Many crawled pages
         # split the page title away from the body chunks, so a query like
         # "vice chancellor message for students" should still match chunks whose
@@ -145,7 +201,10 @@ class PgVectorStore:
             func.coalesce(DocumentChunk.source_url, ""),
             func.coalesce(DocumentChunk.category, ""),
         )
-        ts_vector = func.to_tsvector("english", searchable_text)
+
+        # For person queries: use 'simple' dictionary (no stemming) so names survive.
+        dict_name = "simple" if _looks_like_person_query(query) else "english"
+        ts_vector = func.to_tsvector(dict_name, searchable_text)
         rank = func.ts_rank(ts_vector, ts_query)
 
         stmt = (
@@ -154,7 +213,9 @@ class PgVectorStore:
         )
 
         if category:
-            stmt = stmt.where(DocumentChunk.category == category)
+            stmt = stmt.where(
+                or_(DocumentChunk.category == category, DocumentChunk.source_type == "golden_knowledge")
+            )
 
         stmt = stmt.order_by(rank.desc()).limit(top_k)
         result = await db.execute(stmt)
@@ -195,7 +256,8 @@ class PgVectorStore:
 
         terms = [
             t for t in re.findall(r"[a-zA-Z0-9]+", query.lower())
-            if len(t) > 3 and t not in _QUERY_STOPWORDS
+            # Allow 3-char terms (short surnames like "rao", "ali") but skip stopwords
+            if len(t) > 2 and t not in _QUERY_STOPWORDS
         ]
         if not terms:
             return []
@@ -341,7 +403,86 @@ class PgVectorStore:
                 (keyword_results, keyword_weight),
             ]
 
+        # ── Person-name boost: add direct ILIKE signal for entity queries ──
+        # This ensures that if the query looks like a person name (e.g. "nishant jain"),
+        # chunks containing that exact name surface even if the cross-encoder or
+        # tsquery stemmer would otherwise miss them.
+        if _looks_like_person_query(query):
+            person_results = await self.person_search(db, query, top_k=top_k)
+            if person_results:
+                signals.append((person_results, 2.0))  # High weight — exact name match
+                logger.debug(f"Person search found {len(person_results)} chunks for '{query}'")
+
         return self._rrf_fuse(signals, top_k)
+
+    async def person_search(
+        self,
+        db: AsyncSession,
+        query: str,
+        top_k: int = 10,
+    ) -> List[Dict]:
+        """
+        Direct ILIKE search for person/entity name queries.
+
+        Uses case-insensitive substring matching on chunk_text + filename so
+        a name like "Nishant Jain" or "Atul Chauhan" is found regardless of stemming issues.
+        Matches extracted name tokens (ignoring question/filler words) and prioritizes
+        faculty profiles, contact directories, and golden knowledge chunks.
+        """
+        tokens = _extract_person_name_tokens(query)
+        if not tokens:
+            return []
+
+        searchable = func.concat_ws(
+            " ",
+            DocumentChunk.chunk_text,
+            func.coalesce(DocumentChunk.filename, ""),
+            func.coalesce(DocumentChunk.source_url, ""),
+        )
+
+        full_name = " ".join(tokens)
+
+        # Prefer chunks from faculty/profile/contact/golden sources
+        is_profile_source = or_(
+            DocumentChunk.filename.ilike("%faculty%"),
+            DocumentChunk.filename.ilike("%contact%"),
+            DocumentChunk.filename.ilike("%profile%"),
+            DocumentChunk.filename.ilike("%about%"),
+            DocumentChunk.filename.ilike("%golden%"),
+            DocumentChunk.source_type == "golden_knowledge",
+        )
+
+        stmt = select(DocumentChunk)
+        # Every extracted name token must appear in searchable text
+        for token in tokens:
+            stmt = stmt.where(searchable.ilike(f"%{token}%"))
+
+        stmt = stmt.order_by(
+            case((searchable.ilike(f"%{full_name}%"), 1), else_=0).desc(),
+            case((is_profile_source, 1), else_=0).desc(),
+            DocumentChunk.trust_score.desc(),
+            DocumentChunk.chunk_index,
+        ).limit(top_k)
+
+        result = await db.execute(stmt)
+        rows = result.scalars().all()
+
+        return [
+            {
+                "id": chunk.id,
+                "text": chunk.chunk_text,
+                "document_id": chunk.document_id,
+                "filename": chunk.filename or "",
+                "source_url": chunk.source_url or "",
+                "category": chunk.category or "",
+                "chunk_index": chunk.chunk_index,
+                "score": 1.0,
+                "trust_score": float(chunk.trust_score),
+                "source_type": chunk.source_type or "web_crawl",
+                "search_type": "person",
+            }
+            for chunk in rows
+        ]
 
     # ── Management Operations ────────────────────────────
 

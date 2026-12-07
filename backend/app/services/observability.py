@@ -1,5 +1,5 @@
 """
-Langfuse Observability Service — traces, metrics, and quality tracking.
+Langfuse Observability Service ΓÇö traces, metrics, and quality tracking.
 
 Tracks:
 - Every chat interaction (latency, model, intent, confidence)
@@ -103,7 +103,7 @@ def trace_span(trace: Any, name: str, span_input: Any = None) -> Generator[Any, 
         yield None
 
 @contextmanager
-def trace_generation(trace: Any, name: str, model: str, prompt: Any) -> Generator[Any, None, None]:
+def trace_generation(trace: Any, name: str, model: str, prompt: Any, model_params: Optional[Dict] = None) -> Generator[Any, None, None]:
     """Context manager for tracking LLM generation."""
     if not trace:
         yield None
@@ -111,7 +111,10 @@ def trace_generation(trace: Any, name: str, model: str, prompt: Any) -> Generato
 
     generation = None
     try:
-        generation = trace.generation(name=name, model=model, input=prompt)
+        gen_kwargs = dict(name=name, model=model, input=prompt)
+        if model_params:
+            gen_kwargs["model_parameters"] = model_params
+        generation = trace.generation(**gen_kwargs)
         yield generation
     except Exception as e:
         logger.error(f"Generation trace failed: {e}")

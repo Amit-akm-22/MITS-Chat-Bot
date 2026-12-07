@@ -51,6 +51,30 @@ def _trust_multiplier(trust: float) -> float:
     return 1.00       # Web-crawled pages — default, no boost
 
 
+def _person_search_bonus(candidate: Dict) -> float:
+    """Extra multiplier for chunks surfaced by the person/entity ILIKE search."""
+    if candidate.get("search_type") == "person":
+        return 1.40
+    return 1.00
+
+
+def _profile_content_bonus(candidate: Dict) -> float:
+    """
+    Boost chunks that contain explicit designations, official titles, or contact info
+    over raw forum posts, discussion links, or casual mentions.
+    """
+    text = (candidate.get("text") or "").lower()
+    fn = (candidate.get("filename") or "").lower()
+    role_markers = (
+        "designation", "contact", "email id", "assistant professor",
+        "associate professor", "professor", "head of department",
+        "incharge", "controller", "mobile :", "phone."
+    )
+    if any(m in text for m in role_markers) or any(m in fn for m in ("faculty", "contact", "profile")):
+        return 1.35
+    return 1.00
+
+
 def rerank(
     question: str,
     candidates: List[Dict],
@@ -64,25 +88,14 @@ def rerank(
     Two-stage scoring:
     1. Cross-encoder (ms-marco-MiniLM-L-6-v2) computes semantic relevance
     2. Trust multiplier boosts Golden Knowledge chunks (verified data)
-
-    Args:
-        question:   The user's question (after query rewriting)
-        candidates: List of dicts with 'text' key containing chunk text
-        top_k:      Number of top results to return after reranking
-        score_key:  Key in each candidate dict containing the text
-        min_score:  Raw score threshold — candidates below this are filtered out
-                    (prevents junk chunks from polluting the context)
-
-    Returns:
-        Top-K candidates sorted by final_score (sigmoid(cross_encoder) × trust_multiplier)
     """
     if not candidates:
         return []
 
     model = get_reranker()
 
-    # Build query-document pairs — concatenate question with chunk text for best reranking
-    pairs = [(question, c.get(score_key, "")[:500]) for c in candidates]  # Truncate to 500 chars for speed
+    # Build query-document pairs — expand context window up to 1500 chars so person names aren't cut off
+    pairs = [(question, c.get(score_key, "")[:1500]) for c in candidates]
 
     # Score all pairs — raw logits from cross-encoder
     raw_scores = model.predict(pairs)
@@ -92,15 +105,23 @@ def rerank(
     for i, raw_score in enumerate(raw_scores):
         raw_score = float(raw_score)
 
+        person_bonus = _person_search_bonus(candidates[i])
+        
+        # Person-search chunks contain the exact searched name; protect them from min_score cutoff
+        if candidates[i].get("search_type") == "person":
+            adjusted_score = raw_score + 4.0
+        else:
+            adjusted_score = raw_score
+
         # Filter out clearly irrelevant chunks early
-        if raw_score < min_score:
-            logger.debug(f"Filtered chunk (score={raw_score:.2f}): {candidates[i].get('filename', '?')}")
+        if adjusted_score < min_score:
+            logger.debug(f"Filtered chunk (score={raw_score:.2f}, adjusted={adjusted_score:.2f}): {candidates[i].get('filename', '?')}")
             continue
 
         trust = float(candidates[i].get("trust_score", 0.5))
-        # Normalize to [0,1] then apply trust boost
+        # Normalize to [0,1] then apply trust boost, person bonus, and profile content bonus
         normalized = _sigmoid(raw_score)
-        final_score = normalized * _trust_multiplier(trust)
+        final_score = normalized * _trust_multiplier(trust) * person_bonus * _profile_content_bonus(candidates[i])
 
         candidates[i]["rerank_score"] = round(final_score, 4)
         candidates[i]["raw_rerank_score"] = round(raw_score, 4)
@@ -109,6 +130,21 @@ def rerank(
 
     # Sort by final score (descending)
     ranked = sorted(scored, key=lambda x: x["rerank_score"], reverse=True)
+
+    # ── Fallback: if the cross-encoder filtered EVERYTHING (all below min_score),
+    # return top-3 by RRF/raw embedding score so the LLM still has context.
+    # This happens for queries like "who is X" where the person name appears only
+    # briefly in a chunk — the cross-encoder under-scores it even though it's correct.
+    if not ranked:
+        logger.warning(
+            f"Reranker filtered all {len(candidates)} candidates below min_score={min_score}. "
+            f"Falling back to top-3 by embedding score."
+        )
+        fallback = sorted(candidates, key=lambda x: x.get("rrf_score", x.get("score", 0)), reverse=True)[:3]
+        for c in fallback:
+            c["rerank_score"] = round(_sigmoid(float(c.get("raw_rerank_score", -5.0))), 4)
+            c.setdefault("raw_rerank_score", -5.0)
+        return fallback
 
     # Always include at least 1 VERIFIED chunk if one exists in candidates,
     # even if its cross-encoder score is mediocre
