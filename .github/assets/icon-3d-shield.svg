@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="52" height="52" role="img" aria-label="3D Portal Shield">
+  <defs>
+    <linearGradient id="shFront" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#34d399"/>
+      <stop offset="100%" stop-color="#059669"/>
+    </linearGradient>
+    <linearGradient id="shSide" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="100%" stop-color="#047857"/>
+    </linearGradient>
+    <filter id="glowSh"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <style>
+    @keyframes bobSh { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-4px)} }
+    .sh { animation: bobSh 3.4s ease-in-out infinite; }
+  </style>
+  <ellipse cx="32" cy="56" rx="16" ry="4" fill="#10b981" opacity="0.28" filter="url(#glowSh)"/>
+  <g class="sh">
+    <path d="M32,8 L50,15 V30 C50,41 42,48 32,52 C22,48 14,41 14,30 V15 Z" fill="url(#shFront)" stroke="#d1fae5" stroke-width="1"/>
+    <path d="M32,8 L50,15 V30 C50,41 42,48 32,52 Z" fill="url(#shSide)" opacity="0.45"/>
+    <polyline points="24,30 30,36 41,24" fill="none" stroke="#ffffff" stroke-width="3.4" stroke-linecap="round" stroke-linejoin="round" filter="url(#glowSh)"/>
+  </g>
+</svg>

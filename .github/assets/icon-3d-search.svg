@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="52" height="52" role="img" aria-label="3D Hybrid Search Cube">
+  <defs>
+    <linearGradient id="sTop" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#0ea5e9"/>
+    </linearGradient>
+    <linearGradient id="sLeft" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#3b82f6"/>
+      <stop offset="100%" stop-color="#1d4ed8"/>
+    </linearGradient>
+    <linearGradient id="sRight" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#3730a3"/>
+    </linearGradient>
+    <filter id="glowS"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <style>
+    @keyframes bob { 0%,100%{transform:translateY(0)} 50%{transform:translateY(-4px)} }
+    .c { animation: bob 3.2s ease-in-out infinite; }
+  </style>
+  <ellipse cx="32" cy="56" rx="18" ry="4" fill="#06b6d4" opacity="0.28" filter="url(#glowS)"/>
+  <g class="c">
+    <polygon points="32,10 53,21 32,32 11,21" fill="url(#sTop)" stroke="#e0f2fe" stroke-width="0.9"/>
+    <polygon points="11,21 32,32 32,52 11,41" fill="url(#sLeft)" stroke="#93c5fd" stroke-opacity="0.5" stroke-width="0.8"/>
+    <polygon points="53,21 32,32 32,52 53,41" fill="url(#sRight)" stroke="#c7d2fe" stroke-opacity="0.5" stroke-width="0.8"/>
+    <circle cx="32" cy="21" r="3.5" fill="#ffffff" filter="url(#glowS)"/>
+  </g>
+</svg>

@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 44" width="720" height="44" role="img" aria-label="Dynamic feature highlights">
+  <defs>
+    <linearGradient id="tagGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#818cf8"/>
+      <stop offset="100%" stop-color="#f472b6"/>
+    </linearGradient>
+  </defs>
+  <style>
+    .line {
+      font-family: 'Fira Code', 'Cascadia Code', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      font-size: 16px;
+      font-weight: 600;
+      fill: url(#tagGrad);
+      opacity: 0;
+    }
+    @keyframes cycle1 {
+      0%, 4%   { opacity: 0; transform: translateY(8px); }
+      10%, 28% { opacity: 1; transform: translateY(0px); }
+      33%, 100%{ opacity: 0; transform: translateY(-8px); }
+    }
+    @keyframes cycle2 {
+      0%, 33%  { opacity: 0; transform: translateY(8px); }
+      39%, 61% { opacity: 1; transform: translateY(0px); }
+      66%, 100%{ opacity: 0; transform: translateY(-8px); }
+    }
+    @keyframes cycle3 {
+      0%, 66%  { opacity: 0; transform: translateY(8px); }
+      72%, 94% { opacity: 1; transform: translateY(0px); }
+      100%     { opacity: 0; transform: translateY(-8px); }
+    }
+    .l1 { animation: cycle1 9s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .l2 { animation: cycle2 9s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+    .l3 { animation: cycle3 9s cubic-bezier(0.22, 1, 0.36, 1) infinite; }
+  </style>
+  <text x="360" y="28" text-anchor="middle" class="line l1">⚡ Sub-second Hybrid RAG (pgvector HNSW + BM25 + RRF)</text>
+  <text x="360" y="28" text-anchor="middle" class="line l2">🎓 Live Student Portal Tool Calling via OAuth 2.0 PKCE</text>
+  <text x="360" y="28" text-anchor="middle" class="line l3">🛡️ Zero-Hallucination Guards &amp; Automated RAGAS CI Gates</text>
+</svg>

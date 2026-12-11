@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 200" width="100%" height="200" role="img" aria-label="Animated Hybrid RAG Pipeline Architecture">
+  <defs>
+    <linearGradient id="panelBg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#090d1a"/>
+      <stop offset="100%" stop-color="#111827"/>
+    </linearGradient>
+    <linearGradient id="nodeGlass" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#1e293b" stop-opacity="0.9"/>
+      <stop offset="100%" stop-color="#0f172a" stop-opacity="0.95"/>
+    </linearGradient>
+    <linearGradient id="flowLine" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#ec4899"/>
+    </linearGradient>
+    <filter id="neon" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="3" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <clipPath id="clipBox">
+      <rect width="900" height="200" rx="16"/>
+    </clipPath>
+  </defs>
+
+  <style>
+    @keyframes cardBob {
+      0%, 100% { transform: translateY(0px); }
+      50% { transform: translateY(-4px); }
+    }
+    .n1 { animation: cardBob 4.0s ease-in-out 0.0s infinite; }
+    .n2 { animation: cardBob 4.0s ease-in-out 0.4s infinite; }
+    .n3 { animation: cardBob 4.0s ease-in-out 0.8s infinite; }
+    .n4 { animation: cardBob 4.0s ease-in-out 1.2s infinite; }
+    .n5 { animation: cardBob 4.0s ease-in-out 1.6s infinite; }
+  </style>
+
+  <g clip-path="url(#clipBox)" font-family="'Segoe UI', -apple-system, BlinkMacSystemFont, Roboto, Arial, sans-serif">
+    <rect width="900" height="200" fill="url(#panelBg)"/>
+
+    <!-- Subtle Glow Dots -->
+    <circle cx="150" cy="40" r="65" fill="#06b6d4" opacity="0.06"/>
+    <circle cx="450" cy="120" r="95" fill="#6366f1" opacity="0.08"/>
+    <circle cx="760" cy="60" r="70" fill="#ec4899" opacity="0.06"/>
+
+    <!-- Header Label -->
+    <text x="450" y="30" text-anchor="middle" fill="#94a3b8" font-size="11" font-weight="600" letter-spacing="1.6">
+      REAL-TIME MULTI-STAGE RAG &amp; PORTAL FLOW
+    </text>
+
+    <!-- Connector Track -->
+    <path id="mainTrack" d="M 95 106 L 805 106" fill="none" stroke="url(#flowLine)" stroke-width="2.5" stroke-opacity="0.35" stroke-dasharray="5 5">
+      <animate attributeName="stroke-dashoffset" from="20" to="0" dur="1.2s" repeatCount="indefinite"/>
+    </path>
+
+    <!-- Animated Glowing Packets Along Track -->
+    <circle r="4.5" fill="#67e8f9" filter="url(#neon)">
+      <animateMotion dur="3.4s" repeatCount="indefinite" path="M 95 106 L 805 106"/>
+    </circle>
+    <circle r="4.5" fill="#c084fc" filter="url(#neon)">
+      <animateMotion dur="3.4s" begin="1.7s" repeatCount="indefinite" path="M 95 106 L 805 106"/>
+    </circle>
+
+    <!-- NODE 1: Guard & Cache -->
+    <g class="n1" transform="translate(26, 56)">
+      <rect width="144" height="100" rx="14" fill="url(#nodeGlass)" stroke="#06b6d4" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="22" cy="24" r="5" fill="#06b6d4" filter="url(#neon)"/>
+      <text x="35" y="28" fill="#e2e8f0" font-size="12.5" font-weight="700">1. Guard &amp; Cache</text>
+      <text x="16" y="52" fill="#94a3b8" font-size="10.5">• Injection Filter</text>
+      <text x="16" y="69" fill="#94a3b8" font-size="10.5">• Redis L1 Exact</text>
+      <text x="16" y="86" fill="#67e8f9" font-size="10.5">• pgvector L2 Cache</text>
+    </g>
+
+    <!-- NODE 2: LangGraph Router -->
+    <g class="n2" transform="translate(198, 56)">
+      <rect width="144" height="100" rx="14" fill="url(#nodeGlass)" stroke="#3b82f6" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="22" cy="24" r="5" fill="#3b82f6" filter="url(#neon)"/>
+      <text x="35" y="28" fill="#e2e8f0" font-size="12.5" font-weight="700">2. LangGraph</text>
+      <text x="16" y="52" fill="#94a3b8" font-size="10.5">• Intent Router</text>
+      <text x="16" y="69" fill="#94a3b8" font-size="10.5">• Query Rewriter</text>
+      <text x="16" y="86" fill="#93c5fd" font-size="10.5">• NbN OAuth Tools</text>
+    </g>
+
+    <!-- NODE 3: Hybrid Search -->
+    <g class="n3" transform="translate(370, 56)">
+      <rect width="156" height="100" rx="14" fill="url(#nodeGlass)" stroke="#6366f1" stroke-opacity="0.65" stroke-width="1.3"/>
+      <circle cx="22" cy="24" r="5" fill="#818cf8" filter="url(#neon)"/>
+      <text x="35" y="28" fill="#e2e8f0" font-size="12.5" font-weight="700">3. Hybrid Search</text>
+      <text x="16" y="52" fill="#94a3b8" font-size="10.5">• pgvector (HNSW)</text>
+      <text x="16" y="69" fill="#94a3b8" font-size="10.5">• BM25 + Knowledge Graph</text>
+      <text x="16" y="86" fill="#a5b4fc" font-size="10.5">• RRF + Trust Boost</text>
+    </g>
+
+    <!-- NODE 4: Rerank & Ground -->
+    <g class="n4" transform="translate(554, 56)">
+      <rect width="144" height="100" rx="14" fill="url(#nodeGlass)" stroke="#a855f7" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="22" cy="24" r="5" fill="#a855f7" filter="url(#neon)"/>
+      <text x="35" y="28" fill="#e2e8f0" font-size="12.5" font-weight="700">4. Reranker</text>
+      <text x="16" y="52" fill="#94a3b8" font-size="10.5">• MiniLM Cross-Enc</text>
+      <text x="16" y="69" fill="#94a3b8" font-size="10.5">• Top 20 → Top 8</text>
+      <text x="16" y="86" fill="#d8b4fe" font-size="10.5">• Verified Priority</text>
+    </g>
+
+    <!-- NODE 5: Dual LLM Stream -->
+    <g class="n5" transform="translate(726, 56)">
+      <rect width="148" height="100" rx="14" fill="url(#nodeGlass)" stroke="#ec4899" stroke-opacity="0.55" stroke-width="1.2"/>
+      <circle cx="22" cy="24" r="5" fill="#ec4899" filter="url(#neon)"/>
+      <text x="35" y="28" fill="#e2e8f0" font-size="12.5" font-weight="700">5. LLM Stream</text>
+      <text x="16" y="52" fill="#94a3b8" font-size="10.5">• Groq Qwen / 120B</text>
+      <text x="16" y="69" fill="#94a3b8" font-size="10.5">• Hallucination Guard</text>
+      <text x="16" y="86" fill="#f9a8d4" font-size="10.5">• SSE + Langfuse</text>
+    </g>
+
+    <!-- Bottom Caption -->
+    <text x="450" y="182" text-anchor="middle" fill="#64748b" font-size="10.5">
+      Offline Ingestion: Crawl4AI + PyMuPDF → 3-Tier Structure Chunking → Ollama nomic-embed-text (768d) → PostgreSQL + Celery Graph Extraction
+    </text>
+
+    <rect x="0.75" y="0.75" width="898.5" height="198.5" rx="15.25" fill="none" stroke="#ffffff" stroke-opacity="0.1" stroke-width="1.5"/>
+  </g>
+</svg>

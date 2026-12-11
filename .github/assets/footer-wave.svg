@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 110" width="100%" height="110" role="presentation">
+  <defs>
+    <linearGradient id="footGrad" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#6366f1"/>
+      <stop offset="100%" stop-color="#a855f7"/>
+    </linearGradient>
+    <linearGradient id="footGradSoft" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4" stop-opacity="0.35"/>
+      <stop offset="50%" stop-color="#6366f1" stop-opacity="0.45"/>
+      <stop offset="100%" stop-color="#a855f7" stop-opacity="0.35"/>
+    </linearGradient>
+    <clipPath id="footClip">
+      <rect width="900" height="110" rx="14"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#footClip)">
+    <path fill="url(#footGradSoft)">
+      <animate attributeName="d" dur="7s" repeatCount="indefinite"
+        values="M0,42 C210,12 360,72 560,36 C730,6 820,62 900,32 L900,110 L0,110 Z;
+                M0,34 C200,68 380,14 580,46 C740,70 830,18 900,44 L900,110 L0,110 Z;
+                M0,42 C210,12 360,72 560,36 C730,6 820,62 900,32 L900,110 L0,110 Z"/>
+    </path>
+    <path fill="url(#footGrad)" opacity="0.88">
+      <animate attributeName="d" dur="5.5s" repeatCount="indefinite"
+        values="M0,56 C190,82 370,28 560,60 C720,86 820,38 900,58 L900,110 L0,110 Z;
+                M0,62 C220,30 390,84 580,50 C730,24 830,74 900,52 L900,110 L0,110 Z;
+                M0,56 C190,82 370,28 560,60 C720,86 820,38 900,58 L900,110 L0,110 Z"/>
+    </path>
+    <text x="450" y="92" text-anchor="middle" fill="#f8fafc" font-family="'Segoe UI', -apple-system, Roboto, sans-serif" font-size="12.5" font-weight="600" letter-spacing="0.5">
+      Built with ❤️ for MITS Gwalior • Star ⭐ if you found this helpful!
+    </text>
+  </g>
+</svg>
