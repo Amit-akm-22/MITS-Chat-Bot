@@ -114,9 +114,9 @@ async def verify_google_credential(body: GoogleVerifyRequest):
                 detail="Google email is not verified",
             )
 
-        # Check allowed emails whitelist if configured
+        # Fail closed: require explicit GOOGLE_ALLOWED_EMAILS whitelist for admin Google OAuth
         allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
-        if allowed and email not in allowed:
+        if not allowed or email not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Email '{email}' is not authorized for admin access",
