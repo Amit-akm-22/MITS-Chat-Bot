@@ -633,6 +633,7 @@ async def generate_response_stream(
         buffer = ""
         answer_started = False
         answer_done = False
+        prev_backslash = False
 
         async for chunk in stream:
             if answer_done:
@@ -660,22 +661,24 @@ async def generate_response_stream(
                         else:
                             yield partial
                 # If model outputs plain text with no JSON wrapper, stream it directly
-                elif not any(tok in buffer for tok in ['"answer"', '{"', '{ ']):
-                    if len(buffer) > 20:
-                        answer_started = True
-                        yield buffer
-                        buffer = ""
+                elif not buffer.lstrip().startswith("{") and len(buffer) > 40:
+                    answer_started = True
+                    yield buffer
+                    buffer = ""
             else:
-                # Inside the answer field — check if this token contains the closing unescaped quote
-                end_quote = re.search(r'(?<!\\)"', token)
+                # Inside the answer field — check for unescaped closing quote,
+                # accounting for backslash split across adjacent tokens.
+                check_str = ("\\" + token) if prev_backslash else token
+                end_quote = re.search(r'(?<!\\)"', check_str)
                 if end_quote:
-                    # Closing quote found: only stream the text before the quote
-                    pre_quote = token[:end_quote.start()]
+                    cut = end_quote.start() - (1 if prev_backslash else 0)
+                    pre_quote = token[:max(0, cut)]
                     if pre_quote:
                         yield pre_quote
                     answer_done = True
                     break
                 else:
+                    prev_backslash = token.endswith("\\")
                     yield token
 
         # Fallback: if no structured JSON was ever detected, parse the buffer
