@@ -11,12 +11,13 @@ import { KnowledgeGraphPanel } from "@/components/admin/KnowledgeGraphPanel";
 import { FAQManager } from "@/components/admin/FAQManager";
 import { SandboxPanel } from "@/components/admin/SandboxPanel";
 import { RagasAnalyticsPanel } from "@/components/admin/RagasAnalyticsPanel";
+import { RLAuditPanel } from "@/components/admin/RLAuditPanel";
 
 export default function AdminDashboard() {
   const [token, setToken] = useState<string | null>(null);
   const [sessionExpired, setSessionExpired] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
-  const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "ragas" | "sandbox" | "langfuse">("analytics");
+  const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "ragas" | "rl_audit" | "sandbox" | "langfuse">("analytics");
 
   useEffect(() => {
     // Check if token or error was passed in URL query (e.g. from Google OAuth callback)
@@ -174,6 +175,18 @@ export default function AdminDashboard() {
           </button>
 
           <button
+            onClick={() => setActiveTab("rl_audit")}
+            className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${
+              activeTab === "rl_audit"
+                ? "bg-violet-600/10 text-violet-400 border border-violet-500/20 shadow-[0_0_15px_rgba(139,92,246,0.1)]"
+                : "hover:bg-white/5 hover:text-white border border-transparent"
+            }`}
+          >
+            <Award className={`w-5 h-5 ${activeTab === "rl_audit" ? "text-violet-400" : "text-slate-400"}`} />
+            <span className="font-semibold text-sm">RL Rewards &amp; Audit</span>
+          </button>
+
+          <button
             onClick={() => setActiveTab("faqs")}
             className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${
               activeTab === "faqs" 
@@ -270,6 +283,7 @@ export default function AdminDashboard() {
               {activeTab === "graph" && <KnowledgeGraphPanel token={token} />}
               {activeTab === "faqs" && <FAQManager token={token} />}
               {activeTab === "ragas" && <RagasAnalyticsPanel token={token} />}
+              {activeTab === "rl_audit" && <RLAuditPanel token={token} />}
               {activeTab === "sandbox" && <SandboxPanel />}
               {activeTab === "langfuse" && (
                 <div className="bg-white rounded-2xl shadow-sm border border-slate-200 overflow-hidden flex flex-col h-[calc(100vh-12rem)]">
