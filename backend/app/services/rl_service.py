@@ -11,7 +11,7 @@ from typing import List, Optional
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import DocumentChunk
+from app.models.database import DocumentChunk, RLEvent
 
 logger = logging.getLogger(__name__)
 
@@ -84,3 +84,33 @@ async def apply_chunk_feedback(
     if updated:
         logger.info(f"RL chunk update: {updated} chunks | delta={reward_delta:+.2f}")
     return updated
+
+
+async def record_rl_event(
+    db: AsyncSession,
+    *,
+    chat_id: str,
+    session_id: str,
+    user_identifier: str,
+    intent: Optional[str],
+    rating: int,
+    reward: float,
+    reward_delta: float,
+    chunks_affected: int,
+    cache_evicted: bool,
+    feedback_text: Optional[str] = None,
+) -> None:
+    """Persist an immutable RL audit event for admin visibility."""
+    event = RLEvent(
+        chat_id=chat_id,
+        session_id=session_id,
+        user_identifier=user_identifier or "anonymous",
+        intent=intent,
+        rating=rating,
+        reward=reward,
+        reward_delta=reward_delta,
+        chunks_affected=chunks_affected,
+        cache_evicted=cache_evicted,
+        feedback_text=(feedback_text or "")[:1000] or None,
+    )
+    db.add(event)

@@ -899,6 +899,7 @@ async def chat_stream(
 async def submit_feedback(
     chat_id: str,
     feedback: FeedbackRequest,
+    req: Request,
     db: AsyncSession = Depends(get_db),
 ):
     """Submit detailed feedback on a chat response.
@@ -935,7 +936,7 @@ async def submit_feedback(
     )
     existing_fb = fb_result.scalar_one_or_none()
 
-    from app.services.rl_service import compute_reward, apply_chunk_feedback
+    from app.services.rl_service import compute_reward, apply_chunk_feedback, record_rl_event
     new_reward = compute_reward(feedback.rating, feedback.was_solved, feedback.category)
     old_reward = (
         compute_reward(existing_fb.rating, existing_fb.was_solved, existing_fb.category)
@@ -965,7 +966,7 @@ async def submit_feedback(
         for c in (history_record.citations or [])
         if isinstance(c, dict)
     ]
-    await apply_chunk_feedback(
+    chunks_affected = await apply_chunk_feedback(
         db,
         cited_ids,
         reward_delta=reward_delta,
@@ -973,26 +974,37 @@ async def submit_feedback(
         new_reward=new_reward,
     )
 
-    await db.flush()
-
-    # Trace to Langfuse
-    trace_feedback(
-        session_id=chat_id,  # session_id trace
-        chat_id=actual_chat_id,
-        rating=feedback.rating,
-    )
-
     # Low-rating auto-improvement: evict bad cached answer & flag for admin review
     suggestions_enabled = False
+    cache_evicted = False
     if feedback.rating <= 2:
         from app.services.cache_service import invalidate_cached_response
         await invalidate_cached_response(history_record.question, db)
+        cache_evicted = True
         logger.warning(
             f"LOW QUALITY RESPONSE flagged | session/chat={chat_id} | actual_chat_id={actual_chat_id} | "
             f"rating={feedback.rating} | category={feedback.category} | "
             f"solved={feedback.was_solved} | note='{feedback.feedback_text}'"
         )
         suggestions_enabled = True
+
+    from app.core.security import get_student_email_from_request
+    user_ident = get_student_email_from_request(req) or f"session:{history_record.session_id[:8]}"
+    await record_rl_event(
+        db,
+        chat_id=actual_chat_id,
+        session_id=history_record.session_id,
+        user_identifier=user_ident,
+        intent=history_record.intent,
+        rating=feedback.rating,
+        reward=new_reward,
+        reward_delta=reward_delta,
+        chunks_affected=chunks_affected,
+        cache_evicted=cache_evicted,
+        feedback_text=feedback.feedback_text,
+    )
+
+    await db.flush()
 
     msg = "Thank you! Your feedback helps us improve MITS Copilot."
     if not is_helpful:

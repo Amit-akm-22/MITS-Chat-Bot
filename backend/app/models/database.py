@@ -294,6 +294,24 @@ class ChatFeedback(Base):
     chat: Mapped["ChatHistory"] = relationship(back_populates="feedback")
 
 
+class RLEvent(Base):
+    """Audit ledger of every RL reward/penalty event triggered by user feedback."""
+    __tablename__ = "rl_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    chat_id: Mapped[str] = mapped_column(String(36), ForeignKey("chat_history.id", ondelete="CASCADE"), index=True)
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_identifier: Mapped[str] = mapped_column(String(120), default="anonymous", nullable=False)
+    intent: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    reward: Mapped[float] = mapped_column(Float, nullable=False)
+    reward_delta: Mapped[float] = mapped_column(Float, nullable=False)
+    chunks_affected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cache_evicted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    feedback_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
 # ── FAQ ──────────────────────────────────────────────────
 
 class FAQEntry(Base):
