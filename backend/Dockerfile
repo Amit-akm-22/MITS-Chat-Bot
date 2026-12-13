@@ -15,7 +15,8 @@ ENV PIP_NO_CACHE_DIR=1
 # Python dependencies
 RUN pip install --no-cache-dir --upgrade pip
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir -r requirements.txt \
+    && playwright install --with-deps chromium
 
 
 # Create data directories (cached)

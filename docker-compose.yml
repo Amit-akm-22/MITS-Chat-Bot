@@ -49,6 +49,7 @@ services:
       - ./backend/.env
     volumes:
       - ./data:/app/data
+      - ./mits_faqs.csv:/app/mits_faqs.csv:ro
       - ./backend/app:/app/app
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
@@ -69,6 +70,7 @@ services:
       - ./backend/.env
     volumes:
       - ./data:/app/data
+      - ./mits_faqs.csv:/app/mits_faqs.csv:ro
       - ./backend/app:/app/app
     environment:
       - OLLAMA_BASE_URL=http://ollama:11434
@@ -114,7 +116,7 @@ services:
       context: ./frontend-v2
       dockerfile: Dockerfile
       args:
-        NEXT_PUBLIC_API_URL: "http://localhost:8100/api"
+        NEXT_PUBLIC_API_URL: "${NEXT_PUBLIC_API_URL:-http://localhost:8100/api}"
     container_name: mits-frontend
     ports:
       - "3100:3100"
