@@ -10,6 +10,7 @@ Much more efficient than ConversationBufferMemory:
 
 import json
 import logging
+import re
 from typing import Dict, List, Optional
 import redis.asyncio as redis
 
@@ -68,6 +69,48 @@ async def get_session_context(session_id: str) -> Dict:
         return {"facts": {}, "history": []}
 
 
+def extract_student_facts(text: str) -> Dict[str, str]:
+    """Extract programme, branch, and year from user text using 0-latency regex."""
+    q = (text or "").lower()
+    facts: Dict[str, str] = {}
+
+    prog_patterns = [
+        (r"\bb\.?\s?tech\b", "B.Tech"),
+        (r"\bm\.?\s?tech\b", "M.Tech"),
+        (r"\bmba\b", "MBA"),
+        (r"\bmca\b", "MCA"),
+        (r"\bph\.?\s?d\b", "Ph.D"),
+        (r"\bb\.?\s?arch\b", "B.Arch"),
+    ]
+    for pat, label in prog_patterns:
+        if re.search(pat, q):
+            facts["programme"] = label
+            break
+
+    branch_patterns = [
+        (r"\bcse\b|computer science(?:\s+and\s+engineering)?", "CSE"),
+        (r"\bcsd\b|computer science(?:\s+and\s+)?design", "CSD"),
+        (r"\biot\b|internet of things", "IoT"),
+        (r"\bmac\b|mathematics and computing", "MAC"),
+        (r"\bece\b|electronics(?:\s+and\s+)?communication", "ECE"),
+        (r"\beee\b|\bee\b|electrical engineering", "EE"),
+        (r"\bme\b|mechanical engineering", "ME"),
+        (r"\bce\b|civil engineering", "CE"),
+        (r"\bit\b|information technology", "IT"),
+        (r"\bbiotech\b|biotechnology", "Biotech"),
+    ]
+    for pat, label in branch_patterns:
+        if re.search(pat, q):
+            facts["branch"] = label
+            break
+
+    year_match = re.search(r"\b(1st|2nd|3rd|4th|first|second|third|fourth)\s+year\b", q)
+    if year_match:
+        facts["year"] = year_match.group(1)
+
+    return facts
+
+
 async def save_turn(
     session_id: str,
     question: str,
@@ -96,6 +139,10 @@ async def save_turn(
             "a": answer[:200],
         })
         ctx["history"] = ctx["history"][-5:]
+
+        # Auto-extract facts if caller didn't pass them explicitly
+        if extracted_facts is None:
+            extracted_facts = extract_student_facts(question)
 
         # Merge new facts (overwrite existing keys)
         if extracted_facts:
