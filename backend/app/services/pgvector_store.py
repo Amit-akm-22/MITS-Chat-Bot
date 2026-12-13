@@ -272,7 +272,9 @@ class PgVectorStore:
 
         stmt = select(DocumentChunk)
         if category:
-            stmt = stmt.where(DocumentChunk.category == category)
+            stmt = stmt.where(
+                or_(DocumentChunk.category == category, DocumentChunk.source_type == "golden_knowledge")
+            )
 
         # Require every meaningful term somewhere in metadata+chunk text.
         for term in terms:

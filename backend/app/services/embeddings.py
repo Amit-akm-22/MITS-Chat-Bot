@@ -31,20 +31,32 @@ async def generate_embedding(text: str) -> List[float]:
         raise
 
 
-async def generate_embeddings_batch(texts: List[str]) -> np.ndarray:
+async def generate_embeddings_batch(texts: List[str], retries: int = 2) -> np.ndarray:
     """
     Generate embeddings for a batch of texts.
     Processes sequentially via Ollama (CPU-safe, avoids overload).
+    Retries transient failures and raises instead of writing zero-vectors.
     """
+    import asyncio
+
     embeddings = []
     for i, text in enumerate(texts):
-        try:
-            emb = await generate_embedding(text)
-            embeddings.append(emb)
-        except Exception as e:
-            logger.warning(f"Failed to embed chunk {i}: {e}")
-            # Zero vector fallback to maintain alignment
-            embeddings.append([0.0] * settings.EMBEDDING_DIMENSION)
+        last_err: Optional[Exception] = None
+        for attempt in range(retries + 1):
+            try:
+                emb = await generate_embedding(text)
+                if not emb or len(emb) != settings.EMBEDDING_DIMENSION:
+                    raise ValueError(f"Invalid embedding dimension: {len(emb) if emb else 0}")
+                embeddings.append(emb)
+                last_err = None
+                break
+            except Exception as e:
+                last_err = e
+                if attempt < retries:
+                    await asyncio.sleep(0.5 * (attempt + 1))
+        if last_err is not None:
+            logger.error(f"Failed to embed chunk {i} after {retries + 1} attempts: {last_err}")
+            raise RuntimeError(f"Embedding generation failed at chunk {i}: {last_err}") from last_err
 
     return np.array(embeddings, dtype=np.float32)
 
