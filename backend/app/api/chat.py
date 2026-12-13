@@ -402,7 +402,7 @@ async def chat(
         )
 
     from app.core.security import get_student_email_from_request
-    student_user_id = get_student_email_from_request(req) or (request.student_email.strip().lower() if request.student_email else None)
+    student_user_id = get_student_email_from_request(req)
     response = await process_chat(clean_question, session_id, db=db, debug=request.debug, student_email=student_user_id)
 
     # Log to database
@@ -469,7 +469,7 @@ async def chat_stream(
         faq = exact_result.scalar_one_or_none()
 
     from app.core.security import get_student_email_from_request
-    chatbot_user_id = get_student_email_from_request(req) or (request.student_email.strip().lower() if request.student_email else None)
+    chatbot_user_id = get_student_email_from_request(req)
 
     async def event_generator():
         import time

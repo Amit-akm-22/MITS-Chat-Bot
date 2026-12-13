@@ -41,8 +41,8 @@ async def start_nbn_oauth(
     Initiate OAuth 2.0 PKCE account linking with MITS NbN Portal.
     Generates cryptographically random code_verifier, code_challenge (S256), and state.
     """
-    # Verify student identity
-    user_id = get_student_email_from_request(request) or (student_email.strip().lower() if student_email else None)
+    # Verify student identity strictly via signed JWT
+    user_id = get_student_email_from_request(request)
     if not user_id:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
