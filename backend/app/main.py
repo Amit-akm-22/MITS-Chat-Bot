@@ -125,6 +125,18 @@ async def lifespan(app: FastAPI):
                 "CREATE INDEX IF NOT EXISTS ix_dc_source_type "
                 "ON document_chunks (source_type)"
             ))
+            await conn.execute(text(
+                "ALTER TABLE document_chunks "
+                "ADD COLUMN IF NOT EXISTS rl_reward FLOAT NOT NULL DEFAULT 1.0"
+            ))
+            await conn.execute(text(
+                "ALTER TABLE document_chunks "
+                "ADD COLUMN IF NOT EXISTS rl_positive_count INTEGER NOT NULL DEFAULT 0"
+            ))
+            await conn.execute(text(
+                "ALTER TABLE document_chunks "
+                "ADD COLUMN IF NOT EXISTS rl_negative_count INTEGER NOT NULL DEFAULT 0"
+            ))
         logger.info("✅ DB migration: trust_score & source_type columns ready")
     except Exception as e:
         logger.warning(f"⚠️ Column migration warning (may already exist): {e}")

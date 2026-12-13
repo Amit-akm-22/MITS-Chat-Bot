@@ -935,6 +935,15 @@ async def submit_feedback(
     )
     existing_fb = fb_result.scalar_one_or_none()
 
+    from app.services.rl_service import compute_reward, apply_chunk_feedback
+    new_reward = compute_reward(feedback.rating, feedback.was_solved, feedback.category)
+    old_reward = (
+        compute_reward(existing_fb.rating, existing_fb.was_solved, existing_fb.category)
+        if existing_fb
+        else 0.0
+    )
+    reward_delta = new_reward - old_reward
+
     if existing_fb:
         existing_fb.rating = feedback.rating
         existing_fb.feedback_text = feedback.feedback_text
@@ -950,6 +959,19 @@ async def submit_feedback(
             category=feedback.category,
         )
         db.add(fb)
+
+    cited_ids = [
+        c.get("chunk_id") or c.get("id")
+        for c in (history_record.citations or [])
+        if isinstance(c, dict)
+    ]
+    await apply_chunk_feedback(
+        db,
+        cited_ids,
+        reward_delta=reward_delta,
+        is_new_vote=(existing_fb is None),
+        new_reward=new_reward,
+    )
 
     await db.flush()
 

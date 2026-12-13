@@ -88,6 +88,10 @@ class DocumentChunk(Base):
     # ── Golden Knowledge fields ──────────────────────────
     trust_score: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     source_type: Mapped[str] = mapped_column(String(30), default="web_crawl", nullable=False, index=True)
+    # ── RL Feedback Bandit fields ────────────────────────
+    rl_reward: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    rl_positive_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rl_negative_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     document: Mapped["Document"] = relationship(back_populates="chunks")

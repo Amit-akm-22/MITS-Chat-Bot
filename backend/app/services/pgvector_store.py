@@ -161,6 +161,7 @@ class PgVectorStore:
                 "chunk_index": row.DocumentChunk.chunk_index,
                 "score": float(row.score),
                 "trust_score": float(row.DocumentChunk.trust_score),
+                "rl_reward": float(getattr(row.DocumentChunk, "rl_reward", 1.0) or 1.0),
                 "source_type": row.DocumentChunk.source_type or "web_crawl",
                 "search_type": "semantic",
             }
@@ -232,6 +233,7 @@ class PgVectorStore:
                 "chunk_index": row.DocumentChunk.chunk_index,
                 "score": float(row.score),
                 "trust_score": float(row.DocumentChunk.trust_score),
+                "rl_reward": float(getattr(row.DocumentChunk, "rl_reward", 1.0) or 1.0),
                 "source_type": row.DocumentChunk.source_type or "web_crawl",
                 "search_type": "keyword",
             }
@@ -308,6 +310,7 @@ class PgVectorStore:
                 "chunk_index": chunk.chunk_index,
                 "score": 1.0,
                 "trust_score": float(chunk.trust_score),
+                "rl_reward": float(getattr(chunk, "rl_reward", 1.0) or 1.0),
                 "source_type": chunk.source_type or "web_crawl",
                 "search_type": "metadata",
             }
@@ -343,7 +346,8 @@ class PgVectorStore:
                 chunk_id = result["id"]
                 base = weight / (k + rank + 1)
                 boost = self._trust_multiplier(result.get("trust_score", 0.5))
-                rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + base * boost
+                rl_mult = float(result.get("rl_reward", 1.0) or 1.0)
+                rrf_scores[chunk_id] = rrf_scores.get(chunk_id, 0.0) + base * boost * rl_mult
                 # Keep the richest copy of each chunk (first writer wins identity,
                 # but graph chunks carry a 'reasoning' field we don't want to drop).
                 if chunk_id not in chunk_map:
@@ -480,6 +484,7 @@ class PgVectorStore:
                 "chunk_index": chunk.chunk_index,
                 "score": 1.0,
                 "trust_score": float(chunk.trust_score),
+                "rl_reward": float(getattr(chunk, "rl_reward", 1.0) or 1.0),
                 "source_type": chunk.source_type or "web_crawl",
                 "search_type": "person",
             }
