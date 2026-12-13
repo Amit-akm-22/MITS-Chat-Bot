@@ -541,6 +541,34 @@ async def chat_stream(
                 yield "data: [DONE]\n\n"
                 return
 
+            # ── Redis L1/L2 Cache Check (before running RAG/LLM) ──
+            from app.services.cache_service import get_cached_response, set_cached_response
+            cached = await get_cached_response(request.question) or await get_cached_response(clean_question)
+            if cached and cached.get("answer"):
+                import asyncio
+                cached_ans = cached["answer"]
+                words = cached_ans.split(" ")
+                for i, word in enumerate(words):
+                    await asyncio.sleep(0.005)
+                    token = word if i == len(words) - 1 else word + " "
+                    yield f"data: {token.replace(chr(10), chr(92) + 'n')}\n\n"
+
+                elapsed = int((time.time() - start_t) * 1000)
+                history = ChatHistory(
+                    session_id=request.session_id or str(uuid.uuid4()),
+                    question=request.question,
+                    answer=cached_ans[:10000],
+                    intent=cached.get("intent", "general"),
+                    model_used=cached.get("model_used", "cache"),
+                    confidence=cached.get("confidence", 1.0),
+                    citations=cached.get("citations", []),
+                    response_time_ms=elapsed,
+                )
+                db.add(history)
+                await db.commit()
+                yield "data: [DONE]\n\n"
+                return
+
             # ── Full RAG pipeline for streaming ─────────────────
             with trace_span(trace, name="query-rewrite", span_input=clean_question) as span:
                 from app.services.query_rewriter import rewrite_query
@@ -694,8 +722,21 @@ async def chat_stream(
             with trace_span(trace, name="multi-query-vector-search", span_input=multi_queries) as span:
                 import asyncio
                 store = get_pgvector_store()
-                category_filter = intent if intent not in ("general", "greeting", "out_of_scope") else None
-                
+
+                # ── Knowledge Graph expansion (matches graph.py) ──
+                graph_chunks = []
+                if settings.GRAPH_RETRIEVAL_ENABLED:
+                    try:
+                        from app.services.graph_retriever import retrieve_relationship_context, expand_query_with_graph
+                        graph_chunks = await retrieve_relationship_context(db, clean_question)
+                        expansion = await expand_query_with_graph(db, clean_question)
+                        if expansion and multi_queries:
+                            extra = " ".join(expansion[:8])
+                            multi_queries[0] = f"{multi_queries[0]} {extra}".strip()
+                    except Exception as e:
+                        logger.warning(f"Stream graph expansion failed (degrading to hybrid only): {e}")
+                        graph_chunks = []
+
                 async def search_for_query(q_text: str):
                     emb = await generate_embedding(q_text)
                     return await store.hybrid_search(
@@ -703,7 +744,8 @@ async def chat_stream(
                         query=q_text,
                         query_embedding=emb,
                         top_k=settings.RETRIEVAL_TOP_K,
-                        category=category_filter,
+                        category=None,
+                        graph_results=graph_chunks or None,
                     )
 
                 # Search all queries sequentially (AsyncSession does not allow concurrent operations on the same session)
@@ -789,6 +831,27 @@ async def chat_stream(
             else:
                 calc_conf = parsed_conf
 
+            # ── Hallucination Guard (matches graph.py) ──
+            from app.core.content_filter import add_hallucination_guard
+            guarded_answer = add_hallucination_guard(clean_answer, calc_conf, bool(context_chunks))
+            if len(guarded_answer) > len(clean_answer):
+                suffix = guarded_answer[len(clean_answer):]
+                yield f"data: {suffix.replace(chr(10), chr(92) + 'n')}\n\n"
+                clean_answer = guarded_answer
+
+            citations_payload = [{
+                "id": c.get("id", ""),
+                "chunk_id": c.get("id", ""),
+                "chunk_index": c.get("chunk_index", 0),
+                "title": c.get("filename", "Unknown"),
+                "filename": c.get("filename", "Unknown"),
+                "chunk_text": c.get("text") or c.get("chunk_text") or "",
+                "category": c.get("category", ""),
+                "relevance_score": round(c.get("rerank_score", c.get("score", 0)), 3),
+                "source_type": c.get("source_type", ""),
+                "trust_score": float(c.get("trust_score", 0.5)),
+            } for c in context_chunks[:8]]
+
             history = ChatHistory(
                 session_id=request.session_id or str(uuid.uuid4()),
                 question=request.question,
@@ -798,22 +861,21 @@ async def chat_stream(
                 # [GROQ] Record active Groq model
                 model_used=active_model,
                 confidence=calc_conf,
-                citations=[{
-                    "id": c.get("id", ""),
-                    "chunk_id": c.get("id", ""),
-                    "chunk_index": c.get("chunk_index", 0),
-                    "title": c.get("filename", "Unknown"),
-                    "filename": c.get("filename", "Unknown"),
-                    "chunk_text": c.get("text") or c.get("chunk_text") or "",
-                    "category": c.get("category", ""),
-                    "relevance_score": round(c.get("rerank_score", c.get("score", 0)), 3),
-                    "source_type": c.get("source_type", ""),
-                    "trust_score": float(c.get("trust_score", 0.5)),
-                } for c in context_chunks[:8]],
+                citations=citations_payload,
                 response_time_ms=elapsed,
             )
             db.add(history)
             await db.commit()
+
+            # ── Cache high-confidence answers for instant repeat hits ──
+            if calc_conf >= 0.5 and active_model not in ("fallback", ""):
+                await set_cached_response(request.question, {
+                    "answer": clean_answer[:10000],
+                    "citations": citations_payload,
+                    "confidence": calc_conf,
+                    "model_used": active_model,
+                    "intent": intent,
+                })
 
             yield "data: [DONE]\n\n"
 
