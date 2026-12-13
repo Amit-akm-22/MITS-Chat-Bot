@@ -566,6 +566,8 @@ async def chat_stream(
                 )
                 db.add(history)
                 await db.commit()
+                import json as _json
+                yield f"data: {_json.dumps({'type': 'meta', 'chat_id': history.id})}\n\n"
                 yield "data: [DONE]\n\n"
                 return
 
@@ -877,6 +879,8 @@ async def chat_stream(
                     "intent": intent,
                 })
 
+            import json as _json
+            yield f"data: {_json.dumps({'type': 'meta', 'chat_id': history.id})}\n\n"
             yield "data: [DONE]\n\n"
 
     return StreamingResponse(
@@ -956,9 +960,11 @@ async def submit_feedback(
         rating=feedback.rating,
     )
 
-    # Low-rating auto-improvement: flag for admin review
+    # Low-rating auto-improvement: evict bad cached answer & flag for admin review
     suggestions_enabled = False
     if feedback.rating <= 2:
+        from app.services.cache_service import invalidate_cached_response
+        await invalidate_cached_response(history_record.question, db)
         logger.warning(
             f"LOW QUALITY RESPONSE flagged | session/chat={chat_id} | actual_chat_id={actual_chat_id} | "
             f"rating={feedback.rating} | category={feedback.category} | "
