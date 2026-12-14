@@ -28,9 +28,10 @@ INJECTION_PATTERNS = [
 
 class ChatRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=2000, description="User question about MITS")
-    session_id: Optional[str] = Field(None, description="Session ID for conversation continuity")
+    session_id: Optional[str] = Field(None, description="Conversation/Session ID for continuity")
+    conversation_id: Optional[str] = Field(None, description="Alias for persistent conversation ID")
     debug: bool = Field(False, description="Return the internal prompt for transparency/debugging")
-    student_email: Optional[str] = Field(None, description="Optional student email if logged in")
+    student_email: Optional[str] = Field(None, description="Optional student email hint (never authoritative)")
 
 
     @field_validator("question")
@@ -64,6 +65,11 @@ class ChatResponse(BaseModel):
     answer: str
     citations: List[Citation] = []
     session_id: str
+    conversation_id: Optional[str] = None
+    guest_token: Optional[str] = None
+    chat_id: Optional[str] = None
+    cached: bool = False
+    auth_url: Optional[str] = None
     response_time_ms: int
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     model_used: str = ""
@@ -215,3 +221,63 @@ class HealthResponse(BaseModel):
     database: str
     redis: str
     uptime_seconds: float
+
+
+# ── Persistent Conversations & Long-Term Memory ──────────
+
+class ConversationCreate(BaseModel):
+    title: Optional[str] = Field(default="New Conversation", max_length=255)
+
+
+class ConversationUpdate(BaseModel):
+    title: str = Field(..., min_length=1, max_length=255)
+
+
+class ChatMessageItem(BaseModel):
+    id: str
+    conversation_id: str
+    role: str
+    content: str
+    metadata: Optional[Dict] = None
+    token_count: int = 0
+    sequence_num: int = 0
+    created_at: datetime
+
+
+class ConversationSummaryItem(BaseModel):
+    id: str
+    title: str
+    summary: Optional[str] = None
+    message_count: int = 0
+    created_at: datetime
+    updated_at: datetime
+    last_message_at: Optional[datetime] = None
+
+
+class ConversationListResponse(BaseModel):
+    conversations: List[ConversationSummaryItem]
+    total: int
+    guest_token: Optional[str] = None
+
+
+class ConversationDetailResponse(BaseModel):
+    conversation: ConversationSummaryItem
+    messages: List[ChatMessageItem]
+    guest_token: Optional[str] = None
+
+
+class UserMemoryItem(BaseModel):
+    id: str
+    memory_type: str
+    content: str
+    canonical_key: Optional[str] = None
+    importance_score: float = 0.6
+    source_conversation_id: Optional[str] = None
+    expires_at: Optional[datetime] = None
+    created_at: datetime
+    updated_at: datetime
+
+
+class UserMemoryListResponse(BaseModel):
+    memories: List[UserMemoryItem]
+    total: int

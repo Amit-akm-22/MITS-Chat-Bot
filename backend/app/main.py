@@ -137,9 +137,50 @@ async def lifespan(app: FastAPI):
                 "ALTER TABLE document_chunks "
                 "ADD COLUMN IF NOT EXISTS rl_negative_count INTEGER NOT NULL DEFAULT 0"
             ))
-        logger.info("✅ DB migration: trust_score & source_type columns ready")
+            await conn.execute(text(
+                "ALTER TABLE chat_history "
+                "ADD COLUMN IF NOT EXISTS conversation_id VARCHAR(36) "
+                "REFERENCES conversations(id) ON DELETE SET NULL"
+            ))
+            await conn.execute(text(
+                "ALTER TABLE chat_history "
+                "ADD COLUMN IF NOT EXISTS user_id VARCHAR(255)"
+            ))
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_chat_history_conversation_id ON chat_history (conversation_id)"
+            ))
+            await conn.execute(text(
+                "CREATE INDEX IF NOT EXISTS ix_chat_history_user_id ON chat_history (user_id)"
+            ))
+        logger.info("✅ DB migration: trust_score, source_type & conversation columns ready")
     except Exception as e:
         logger.warning(f"⚠️ Column migration warning (may already exist): {e}")
+
+    # ── Initialize LangGraph PostgreSQL Checkpointer Pool ───
+    try:
+        from psycopg_pool import AsyncConnectionPool
+        from psycopg.rows import dict_row
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+        from app.services.graph import set_graph_checkpointer
+
+        pg_pool = AsyncConnectionPool(
+            conninfo=settings.postgres_psycopg_dsn,
+            min_size=settings.CHECKPOINTER_POOL_MIN_SIZE,
+            max_size=settings.CHECKPOINTER_POOL_MAX_SIZE,
+            open=False,
+            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+        )
+        await pg_pool.open()
+        checkpointer = AsyncPostgresSaver(pg_pool)
+        await checkpointer.setup()
+        app.state.pg_pool = pg_pool
+        app.state.checkpointer = checkpointer
+        set_graph_checkpointer(checkpointer)
+        logger.info("✅ LangGraph AsyncPostgresSaver checkpointer pool initialized")
+    except Exception as e:
+        app.state.pg_pool = None
+        app.state.checkpointer = None
+        logger.error(f"❌ LangGraph AsyncPostgresSaver init failed (will retry lazily): {e}")
 
     # ── Auto-seed Golden Knowledge ─────────────────────────
     # Seeds verified MITS knowledge on first startup. Idempotent — the single
@@ -164,6 +205,18 @@ async def lifespan(app: FastAPI):
     yield
 
     logger.info("Shutting down gracefully...")
+    pg_pool = getattr(app.state, "pg_pool", None)
+    if pg_pool is not None:
+        try:
+            await pg_pool.close()
+            logger.info("✅ Closed LangGraph AsyncPostgresSaver connection pool")
+        except Exception as e:
+            logger.warning(f"⚠️ Pool close warning: {e}")
+    try:
+        from app.services.graph import close_graph_checkpointer
+        await close_graph_checkpointer()
+    except Exception:
+        pass
 
 
 
@@ -185,7 +238,8 @@ app.add_middleware(
     ],
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept"],
+    allow_headers=["Authorization", "Content-Type", "Accept", "X-Guest-Token"],
+    expose_headers=["X-Guest-Token", "X-Conversation-Id"],
     max_age=86400,
 )
 

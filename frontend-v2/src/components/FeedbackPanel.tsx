@@ -3,6 +3,7 @@
 import { useState } from "react";
 import { ThumbsUp, ThumbsDown, Star, CheckCircle2, XCircle, Loader2, Send, AlertTriangle } from "lucide-react";
 import { getApiUrl } from "@/lib/api-config";
+import { getAuthHeaders } from "@/lib/chat-api";
 
 interface FeedbackPanelProps {
   chatId: string;
@@ -45,7 +46,8 @@ export function FeedbackPanel({ chatId, onClose }: FeedbackPanelProps) {
     try {
       const res = await fetch(getApiUrl(`/chat/${chatId}/feedback`), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: getAuthHeaders({ "Content-Type": "application/json" }),
+        credentials: "include",
         body: JSON.stringify({
           rating,
           feedback_text: feedbackText || null,

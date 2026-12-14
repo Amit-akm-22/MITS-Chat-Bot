@@ -16,7 +16,7 @@ import datetime
 from zoneinfo import ZoneInfo
 import unittest
 
-from app.services.intent_router import classify_intent
+from app.services.intent_router import classify_intent, extract_nbn_target_subject
 from app.services.nbn_auth_service import (
     generate_pkce_pair,
     encrypt_token,
@@ -27,7 +27,11 @@ from app.services.nbn_auth_service import (
     get_linked_nbn_token,
 )
 from app.services.nbn_api_service import calculate_deadline_metrics
-from app.services.chatbot_tools import NBN_TOOL_DEFINITIONS, execute_nbn_tool
+from app.services.chatbot_tools import (
+    NBN_TOOL_DEFINITIONS,
+    execute_nbn_tool,
+    _target_matches_owner,
+)
 from app.models.database import async_session, engine, LinkedNbnAccount, NbnOAuthState
 
 
@@ -165,6 +169,98 @@ class TestNbNIntegrationSuite(unittest.IsolatedAsyncioTestCase):
             # Clean up test state
             await db.delete(saved_state)
             await db.commit()
+
+    def test_08_nbn_target_extraction_and_ownership_guard(self):
+        """Self queries must pass; third-party names, relations, rolls, and emails must be blocked."""
+        # Self / purpose queries should NOT flag a third-party target
+        self_queries = [
+            "give me my status of the noc",
+            "What is my No-Dues status?",
+            "mera no dues kaha tak pahuncha?",
+            "noc status for my internship at Budding Mariners",
+            "Explain the No-Dues procedure and tell me my current status",
+            "Which department is processing my NOC?",
+        ]
+        for q in self_queries:
+            self.assertIsNone(
+                extract_nbn_target_subject(q),
+                f"Expected no third-party target for self-query: '{q}'",
+            )
+
+        # Third-party queries MUST extract the right target
+        cases = [
+            ("give me the noc status of the ayan ahmed khan", "name", "ayan ahmed khan"),
+            ("check ayan ahmed khan's noc status", "name", "ayan ahmed khan"),
+            ("ayan ahmed khan ka noc status batao", "name", "ayan ahmed khan"),
+            ("ayan ahmed khan noc status", "name", "ayan ahmed khan"),
+            ("give me the noc status of Amit Manmode", "name", "amit manmode"),
+            ("give me the noc status of my friend", "third_party", "my friend"),
+            ("check another student's no dues", "third_party", "another student's"),
+            ("noc status of 0901CS221045", "roll_number", "0901cs221045"),
+            ("noc status of ayan@mitsgwalior.in", "email", "ayan@mitsgwalior.in"),
+        ]
+        for q, expected_kind, expected_val in cases:
+            target = extract_nbn_target_subject(q)
+            self.assertIsNotNone(target, f"Expected target extraction for '{q}'")
+            self.assertEqual(target["kind"], expected_kind, f"Wrong kind for '{q}'")
+            self.assertEqual(target["value"], expected_val, f"Wrong value for '{q}'")
+
+        # Ownership verification for logged-in student Amit Manmode
+        owner_names = ["Amit Manmode"]
+        owner_emails = ["24cs10am22@mitsgwalior.in"]
+        owner_ids = ["24CS10AM22"]
+
+        # Asking about own name/roll/email → allowed
+        self.assertTrue(_target_matches_owner(
+            extract_nbn_target_subject("give me the noc status of Amit Manmode"),
+            owner_names, owner_emails, owner_ids,
+        ))
+        self.assertTrue(_target_matches_owner(
+            extract_nbn_target_subject("noc status of 24cs10am22"),
+            owner_names, owner_emails, owner_ids,
+        ))
+
+        # Asking about any other student → denied
+        for blocked_q in [
+            "give me the noc status of the ayan ahmed khan",
+            "give me the noc status of Amit Sharma",
+            "noc status of my friend",
+            "noc status of 0901CS221045",
+            "noc status of ayan@mitsgwalior.in",
+        ]:
+            target = extract_nbn_target_subject(blocked_q)
+            self.assertFalse(
+                _target_matches_owner(target, owner_names, owner_emails, owner_ids),
+                f"Should have denied third-party query: '{blocked_q}'",
+            )
+
+    async def test_09_execute_nbn_tool_denies_third_party_lookup(self):
+        """execute_nbn_tool must return access_denied for third-party NOC/No-Dues queries."""
+        async with async_session() as db:
+            # 1. Authenticated user asking for someone else's status
+            res_auth = await execute_nbn_tool(
+                tool_name="get_noc_status",
+                chatbot_user_id="24cs10am22@mitsgwalior.in",
+                db=db,
+                session_id="test_sess_privacy_01",
+                pending_query="give me the noc status of the ayan ahmed khan",
+                student_name="Amit Manmode",
+            )
+            self.assertFalse(res_auth["success"])
+            self.assertTrue(res_auth.get("access_denied"))
+            self.assertIn("do not have access", res_auth["message"].lower())
+
+            # 2. Unauthenticated user asking for someone else's status
+            res_unauth = await execute_nbn_tool(
+                tool_name="get_noc_status",
+                chatbot_user_id=None,
+                db=db,
+                session_id="test_sess_privacy_02",
+                pending_query="give me the noc status of the ayan ahmed khan",
+            )
+            self.assertFalse(res_unauth["success"])
+            self.assertTrue(res_unauth.get("access_denied"))
+            self.assertIn("do not have access", res_unauth["message"].lower())
 
 
 if __name__ == "__main__":

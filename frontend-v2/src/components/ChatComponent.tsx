@@ -12,6 +12,20 @@ import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { FeedbackPanel } from "./FeedbackPanel";
 import { getApiUrl } from "@/lib/api-config";
+import {
+  ConversationSummaryDto,
+  ChatMessageDto,
+  clearLocalAuthAndConversationState,
+  createConversation,
+  deleteConversation as apiDeleteConversation,
+  fetchConversationDetail,
+  fetchConversations,
+  getAuthHeaders,
+  getStoredActiveConversationId,
+  persistGuestTokenFromResponse,
+  renameConversation as apiRenameConversation,
+  setStoredActiveConversationId,
+} from "@/lib/chat-api";
 import { cn } from "@/lib/utils";
 import { motion, AnimatePresence } from "framer-motion";
 import * as React from "react";
@@ -174,7 +188,11 @@ const QUICK_TOPICS = [
 
 export function ChatComponent() {
   const [messages, setMessages] = useState<Message[]>([]);
-  const [sessionId, setSessionId] = useState<string>(() => generateUUID());
+  const [sessionId, setSessionId] = useState<string>("");
+  const activeSessionIdRef = useRef<string>("");
+  const [isBackendSynced, setIsBackendSynced] = useState<boolean>(false);
+  const [isHistoryLoading, setIsHistoryLoading] = useState<boolean>(false);
+  const [historyError, setHistoryError] = useState<string | null>(null);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const footerBottomRef = useRef<HTMLDivElement>(null);
   const abortControllerRef = useRef<AbortController | null>(null);
@@ -201,7 +219,7 @@ export function ChatComponent() {
     type: "success" | "error" | "info";
     message: string;
   } | null>(null);
-  const handleSendRef = useRef<((overrideValue?: string | React.MouseEvent) => Promise<void>) | null>(null);
+  const handleSendRef = useRef<((overrideValue?: string | React.MouseEvent, overrideSessionId?: string) => Promise<void>) | null>(null);
 
   const [value, setValue] = useState("");
   const [isTyping, setIsTyping] = useState(false);
@@ -217,49 +235,133 @@ export function ChatComponent() {
 
   const { textareaRef, adjustHeight } = useAutoResizeTextarea({ minHeight: 52, maxHeight: 180 });
 
-  // Initialize student user and saved conversations from localStorage
-  useEffect(() => {
-    setMounted(true);
-    try {
-      const savedUser = localStorage.getItem("mits_student_user");
-      if (savedUser) setStudentUser(JSON.parse(savedUser));
-      const savedChats = localStorage.getItem("mits_saved_conversations");
-      if (savedChats) setSavedConversations(JSON.parse(savedChats));
-    } catch (e) {
-      console.error("Failed to restore student session:", e);
+  const mapDetailMessages = useCallback((detailMsgs: ChatMessageDto[]): Message[] => {
+    const out: Message[] = [];
+    let lastUserQuestion: string | undefined;
+    for (const m of detailMsgs || []) {
+      if (m.role === "user") {
+        lastUserQuestion = m.content;
+        out.push({
+          id: m.id,
+          role: "user",
+          content: m.content,
+        });
+      } else if (m.role === "assistant") {
+        out.push({
+          id: m.id,
+          chatId: m.metadata?.chat_history_id,
+          role: "bot",
+          content: m.content,
+          question: lastUserQuestion,
+        });
+      }
     }
+    return out;
   }, []);
 
-  // Auto-save active conversation to localStorage
-  useEffect(() => {
-    if (!messages || messages.length === 0) return;
-    try {
-      const stored = localStorage.getItem("mits_saved_conversations");
-      const list: SavedConversation[] = stored ? JSON.parse(stored) : [];
-      const firstUserMsg = messages.find((m) => m.role === "user");
-      const title = firstUserMsg ? firstUserMsg.content.slice(0, 65) : "New Chat";
-      const existingIdx = list.findIndex((c) => c.id === sessionId);
-      const now = Date.now();
-      const updated: SavedConversation = {
-        id: sessionId,
-        title,
-        createdAt: existingIdx >= 0 ? list[existingIdx].createdAt : now,
-        updatedAt: now,
-        messages,
-        studentEmail: studentUser?.email,
-      };
-      if (existingIdx >= 0) {
-        list[existingIdx] = updated;
-      } else {
-        list.unshift(updated);
+  const mapSummaryList = useCallback(
+    (convs: ConversationSummaryDto[], userEmail?: string): SavedConversation[] =>
+      (convs || []).map((c) => ({
+        id: c.id,
+        title: c.title || "New Conversation",
+        createdAt: new Date(c.created_at).getTime() || Date.now(),
+        updatedAt: new Date(c.last_message_at || c.updated_at || c.created_at).getTime() || Date.now(),
+        messageCount: c.message_count || 0,
+        messages: [],
+        studentEmail: userEmail,
+        synced: true,
+      })),
+    []
+  );
+
+  const refreshConversationsFromServer = useCallback(
+    async (userEmailOverride?: string) => {
+      try {
+        const listRes = await fetchConversations();
+        const emailVal = userEmailOverride ?? studentUser?.email;
+        setSavedConversations(mapSummaryList(listRes.conversations || [], emailVal));
+        setIsBackendSynced(true);
+        setHistoryError(null);
+      } catch {
+        setIsBackendSynced(false);
       }
-      const trimmed = list.slice(0, 50);
-      localStorage.setItem("mits_saved_conversations", JSON.stringify(trimmed));
-      setSavedConversations(trimmed);
-    } catch (e) {
-      console.error("Auto-save error:", e);
+    },
+    [mapSummaryList, studentUser]
+  );
+
+  // Sync activeSessionIdRef cleanly with React state
+  useEffect(() => {
+    activeSessionIdRef.current = sessionId;
+  }, [sessionId]);
+
+  // Restore user + active backend conversation across refresh / reopen
+  useEffect(() => {
+    setMounted(true);
+    let cancelled = false;
+
+    async function bootstrapConversationState() {
+      let restoredEmail: string | undefined;
+      try {
+        const savedUser = localStorage.getItem("mits_student_user");
+        if (savedUser) {
+          const parsed = JSON.parse(savedUser);
+          setStudentUser(parsed);
+          restoredEmail = parsed?.email;
+        }
+      } catch (e) {
+        console.error("Failed to restore student session:", e);
+      }
+
+      setIsHistoryLoading(true);
+      setHistoryError(null);
+      try {
+        const listRes = await fetchConversations();
+        if (cancelled) return;
+        setSavedConversations(mapSummaryList(listRes.conversations || [], restoredEmail));
+        setIsBackendSynced(true);
+
+        const targetId = getStoredActiveConversationId();
+        if (targetId) {
+          try {
+            const detail = await fetchConversationDetail(targetId);
+            if (cancelled) return;
+            setSessionId(detail.conversation.id);
+            activeSessionIdRef.current = detail.conversation.id;
+            setStoredActiveConversationId(detail.conversation.id);
+            setMessages(mapDetailMessages(detail.messages));
+          } catch (err: unknown) {
+            if (cancelled) return;
+            const errStatus = (err as { status?: number })?.status;
+            if (errStatus === 404 || errStatus === 403 || errStatus === 401) {
+              setStoredActiveConversationId(null);
+              const fresh = generateUUID();
+              setSessionId(fresh);
+              activeSessionIdRef.current = fresh;
+              setMessages([]);
+            }
+          }
+        } else {
+          const fresh = generateUUID();
+          setSessionId(fresh);
+          activeSessionIdRef.current = fresh;
+        }
+      } catch {
+        if (cancelled) return;
+        setIsBackendSynced(false);
+        setHistoryError("Backend history unreachable — showing local session.");
+        const fallbackId = getStoredActiveConversationId() || generateUUID();
+        setSessionId(fallbackId);
+        activeSessionIdRef.current = fallbackId;
+      } finally {
+        if (!cancelled) setIsHistoryLoading(false);
+      }
     }
-  }, [messages, sessionId, studentUser]);
+
+    bootstrapConversationState();
+    return () => {
+      cancelled = true;
+    };
+  }, [mapDetailMessages, mapSummaryList]);
 
   // Close student menu on click outside
   useEffect(() => {
@@ -377,13 +479,15 @@ export function ChatComponent() {
     }
   }, [studentUser, fetchNbnStatus]);
 
-  // Handle OAuth redirect return params (?nbn_linked=true, ?resume_query=..., ?nbn_error=...)
+  // Handle OAuth redirect return params (?nbn_linked=true, ?session_id=..., ?conversation_id=..., ?resume_query=..., ?nbn_error=...)
   useEffect(() => {
     if (typeof window !== "undefined") {
       const searchParams = new URLSearchParams(window.location.search);
       const nbnLinked = searchParams.get("nbn_linked");
       const nbnError = searchParams.get("nbn_error");
       const resumeQuery = searchParams.get("resume_query");
+      const returnedConvId =
+        searchParams.get("conversation_id") || searchParams.get("session_id");
 
       if (nbnLinked === "true") {
         setNbnNotification({
@@ -391,12 +495,25 @@ export function ChatComponent() {
           message: "🎉 MITS NbN Portal successfully connected! You can now ask about your No-Dues, NOC, and Bonafide status in real time.",
         });
         fetchNbnStatus();
-        const cleanUrl = window.location.pathname;
-        window.history.replaceState({}, document.title, cleanUrl);
+
+        if (returnedConvId) {
+          setSessionId(returnedConvId);
+          activeSessionIdRef.current = returnedConvId;
+          setStoredActiveConversationId(returnedConvId);
+          fetchConversationDetail(returnedConvId)
+            .then((detail) => {
+              setMessages(mapDetailMessages(detail.messages));
+              setIsBackendSynced(true);
+            })
+            .catch(() => {});
+        } else {
+          const cleanUrl = window.location.pathname;
+          window.history.replaceState({}, document.title, cleanUrl);
+        }
 
         if (resumeQuery) {
           setTimeout(() => {
-            handleSendRef.current?.(resumeQuery);
+            handleSendRef.current?.(resumeQuery, returnedConvId || activeSessionIdRef.current);
           }, 700);
         }
       } else if (nbnError) {
@@ -404,12 +521,12 @@ export function ChatComponent() {
           type: "error",
           message: `Failed to link MITS NbN account: ${decodeURIComponent(nbnError)}`,
         });
-        const cleanUrl = window.location.pathname;
-        window.history.replaceState({}, document.title, cleanUrl);
+        const activeId = getStoredActiveConversationId();
+        setStoredActiveConversationId(activeId);
         setTimeout(() => setNbnNotification(null), 8000);
       }
     }
-  }, [fetchNbnStatus]);
+  }, [fetchNbnStatus, mapDetailMessages]);
 
   // Speech setup
   useEffect(() => {
@@ -552,42 +669,103 @@ export function ChatComponent() {
   };
 
   // ── Conversation Handlers ──
-  const handleStartNewChat = () => {
-    setSessionId(generateUUID());
+  const handleStartNewChat = async () => {
     setMessages([]);
     setValue("");
     setIsHistoryOpen(false);
-  };
-
-  const handleSelectConversation = (conv: SavedConversation) => {
-    setSessionId(conv.id);
-    setMessages(conv.messages as Message[]);
-    setIsHistoryOpen(false);
-  };
-
-  const handleDeleteConversation = (id: string, e: React.MouseEvent) => {
-    e.stopPropagation();
-    const next = savedConversations.filter((c) => c.id !== id);
-    setSavedConversations(next);
-    localStorage.setItem("mits_saved_conversations", JSON.stringify(next));
-    if (sessionId === id) {
-      handleStartNewChat();
+    setHistoryError(null);
+    try {
+      const created = await createConversation("New Conversation");
+      const newId = created.conversation.id;
+      setSessionId(newId);
+      activeSessionIdRef.current = newId;
+      setStoredActiveConversationId(newId);
+      await refreshConversationsFromServer();
+    } catch {
+      const fallbackId = generateUUID();
+      setSessionId(fallbackId);
+      activeSessionIdRef.current = fallbackId;
+      setStoredActiveConversationId(fallbackId);
+      setIsBackendSynced(false);
     }
   };
 
-  const handleClearAllHistory = () => {
-    if (confirm("Are you sure you want to clear your conversation history?")) {
-      setSavedConversations([]);
-      localStorage.removeItem("mits_saved_conversations");
-      handleStartNewChat();
+  const handleSelectConversation = async (conv: SavedConversation) => {
+    setIsHistoryOpen(false);
+    setIsHistoryLoading(true);
+    setHistoryError(null);
+    setSessionId(conv.id);
+    activeSessionIdRef.current = conv.id;
+    setStoredActiveConversationId(conv.id);
+    try {
+      const detail = await fetchConversationDetail(conv.id);
+      setMessages(mapDetailMessages(detail.messages));
+      setIsBackendSynced(true);
+    } catch {
+      setHistoryError("Unable to load messages for selected conversation.");
+      if (conv.messages && conv.messages.length > 0) {
+        setMessages(conv.messages as Message[]);
+      } else {
+        setMessages([]);
+      }
+      setIsBackendSynced(false);
+    } finally {
+      setIsHistoryLoading(false);
+    }
+  };
+
+  const handleRenameConversation = async (id: string, newTitle: string) => {
+    try {
+      const updated = await apiRenameConversation(id, newTitle);
+      setSavedConversations((prev) =>
+        prev.map((c) => (c.id === id ? { ...c, title: updated.title } : c))
+      );
+      setIsBackendSynced(true);
+    } catch {
+      setHistoryError("Failed to rename conversation on server.");
+    }
+  };
+
+  const handleDeleteConversation = async (id: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      await apiDeleteConversation(id);
+      const next = savedConversations.filter((c) => c.id !== id);
+      setSavedConversations(next);
+      setIsBackendSynced(true);
+      if (sessionId === id) {
+        await handleStartNewChat();
+      }
+    } catch {
+      setHistoryError("Failed to delete conversation on server.");
+    }
+  };
+
+  const handleClearAllHistory = async () => {
+    if (confirm("Are you sure you want to delete all saved conversations?")) {
+      setIsHistoryLoading(true);
+      try {
+        for (const c of savedConversations) {
+          await apiDeleteConversation(c.id).catch(() => {});
+        }
+        setSavedConversations([]);
+        await handleStartNewChat();
+      } finally {
+        setIsHistoryLoading(false);
+      }
     }
   };
 
   const handleStudentLogout = () => {
-    localStorage.removeItem("mits_student_user");
-    localStorage.removeItem("mits_student_token");
+    clearLocalAuthAndConversationState();
     setStudentUser(null);
     setNbnStatus(null);
+    setSavedConversations([]);
+    setMessages([]);
+    const freshId = generateUUID();
+    setSessionId(freshId);
+    activeSessionIdRef.current = freshId;
+    setIsBackendSynced(false);
     setIsStudentMenuOpen(false);
   };
 
@@ -611,7 +789,10 @@ export function ChatComponent() {
     );
   };
 
-  const handleSend = async (overrideValue?: string | React.MouseEvent) => {
+  const handleSend = async (
+    overrideValue?: string | React.MouseEvent,
+    overrideSessionId?: string
+  ) => {
     const text = typeof overrideValue === "string" ? overrideValue : value;
     if (!text.trim() || isTyping) return;
 
@@ -620,6 +801,14 @@ export function ChatComponent() {
     }
     const controller = new AbortController();
     abortControllerRef.current = controller;
+
+    let resolvedSessionId = overrideSessionId || activeSessionIdRef.current || sessionId;
+    if (!resolvedSessionId) {
+      resolvedSessionId = generateUUID();
+      setSessionId(resolvedSessionId);
+      activeSessionIdRef.current = resolvedSessionId;
+    }
+    setStoredActiveConversationId(resolvedSessionId);
 
     const userMsg: Message = { id: generateUUID(), role: "user", content: text };
     setMessages((p) => [...p, userMsg]);
@@ -632,20 +821,34 @@ export function ChatComponent() {
     setMessages((p) => [...p, { id: botId, role: "bot", content: "", isStreaming: true, question: text }]);
 
     try {
-      const studentToken = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (studentToken) headers["Authorization"] = `Bearer ${studentToken}`;
+      const headers = getAuthHeaders({ "Content-Type": "application/json" });
 
       const res = await fetch(getApiUrl("/chat/stream"), {
         method: "POST",
         headers,
+        credentials: "include",
         signal: controller.signal,
         body: JSON.stringify({
           question: text,
-          session_id: sessionId,
+          session_id: resolvedSessionId,
+          conversation_id: resolvedSessionId,
           student_email: studentUser?.email || undefined,
         }),
       });
+
+      persistGuestTokenFromResponse(res);
+      const headerConvId = res.headers.get("X-Conversation-Id");
+      if (headerConvId && headerConvId !== resolvedSessionId) {
+        resolvedSessionId = headerConvId;
+        setSessionId(headerConvId);
+        activeSessionIdRef.current = headerConvId;
+        setStoredActiveConversationId(headerConvId);
+      }
+
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => ({}));
+        throw new Error(errPayload.detail || `Request failed (${res.status})`);
+      }
 
       if (!res.body) throw new Error("No body");
       const reader = res.body.getReader();
@@ -688,11 +891,22 @@ export function ChatComponent() {
             if (speechSynthesisActive) speakText(clean(full));
             continue;
           }
-          if (data.trim().startsWith("{") && data.includes('"type": "meta"')) {
+          if (data.trim().startsWith("{") && data.includes('"type"')) {
             try {
               const meta = JSON.parse(data);
-              if (meta?.type === "meta" && meta?.chat_id) {
-                serverChatId = meta.chat_id;
+              if (meta?.type === "meta") {
+                if (meta?.chat_id) serverChatId = meta.chat_id;
+                if (meta?.guest_token) persistGuestTokenFromResponse(null, meta.guest_token);
+                const returnedCid = meta?.conversation_id || meta?.session_id;
+                if (returnedCid) {
+                  setSessionId(returnedCid);
+                  activeSessionIdRef.current = returnedCid;
+                  setStoredActiveConversationId(returnedCid);
+                }
+                continue;
+              }
+              if (meta?.type === "error") {
+                full = meta.message || "Sorry, an error occurred while generating your response.";
                 continue;
               }
             } catch {
@@ -726,6 +940,7 @@ export function ChatComponent() {
                 : m
           )
         );
+        refreshConversationsFromServer();
       }
     } catch (err: any) {
       if (err?.name === "AbortError" || controller.signal.aborted) {
@@ -1395,8 +1610,15 @@ export function ChatComponent() {
       <StudentAuthModal
         isOpen={isAuthModalOpen}
         onClose={() => setIsAuthModalOpen(false)}
-        onLoginSuccess={(user) => {
+        onLoginSuccess={async (user) => {
           setStudentUser(user);
+          await refreshConversationsFromServer(user.email);
+          const currentCid = activeSessionIdRef.current;
+          if (currentCid) {
+            fetchConversationDetail(currentCid)
+              .then((detail) => setMessages(mapDetailMessages(detail.messages)))
+              .catch(() => {});
+          }
         }}
       />
 
@@ -1409,8 +1631,12 @@ export function ChatComponent() {
         onSelectConversation={handleSelectConversation}
         onNewChat={handleStartNewChat}
         onDeleteConversation={handleDeleteConversation}
+        onRenameConversation={handleRenameConversation}
         onClearAll={handleClearAllHistory}
         onOpenAuth={() => setIsAuthModalOpen(true)}
+        isBackendSynced={isBackendSynced}
+        isLoading={isHistoryLoading}
+        error={historyError}
       />
     </div>
   );

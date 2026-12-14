@@ -147,6 +147,29 @@ class Settings(BaseSettings):
     LANGFUSE_SECRET_KEY: str = ""
     LANGFUSE_HOST: str = "http://localhost:3001"
 
+    # ── Conversational Memory & LangGraph Checkpointer ───
+    MEMORY_SHORT_TERM_LIMIT: int = 12
+    MEMORY_RECENT_TOKEN_BUDGET: int = 2400
+    MEMORY_SUMMARY_TOKEN_THRESHOLD: int = 1800
+    MEMORY_SUMMARY_KEEP_RECENT: int = 6
+    MEMORY_LONG_TERM_TOP_K: int = 5
+    MEMORY_LONG_TERM_MIN_SIMILARITY: float = 0.68
+    MEMORY_LONG_TERM_TTL_DAYS: int = 90
+    LLM_CONTEXT_TOKEN_BUDGET: int = 6000
+    GUEST_IDENTITY_TTL_SECONDS: int = 2592000  # 30 days
+    CHECKPOINTER_POOL_MIN_SIZE: int = 2
+    CHECKPOINTER_POOL_MAX_SIZE: int = 12
+
+    @property
+    def postgres_psycopg_dsn(self) -> str:
+        """Return standard postgresql:// DSN compatible with psycopg / AsyncPostgresSaver."""
+        url = self.DATABASE_URL
+        if url.startswith("postgresql+asyncpg://"):
+            return url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        if url.startswith("postgres://"):
+            return url.replace("postgres://", "postgresql://", 1)
+        return url
+
     class Config:
         env_file = ".env"
         env_file_encoding = "utf-8"

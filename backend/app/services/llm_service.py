@@ -898,7 +898,11 @@ You have retrieved verified, real-time application records directly from the MIT
 8. IF NO APPLICATION EXISTS:
    - Inform the student politely and guide them to apply through the official portal at https://nbn.mitsgwalior.in.
 
-9. FORMATTING REQUIREMENT:
+9. PRIVACY & IDENTITY GROUNDING (CRITICAL):
+   - Every record in the payload belongs ONLY to the currently authenticated student shown in `authenticated_student_name` or `student_info.name`.
+   - NEVER substitute, adopt, or display any other person's name mentioned in the user's question onto the verified application record.
+
+10. FORMATTING REQUIREMENT:
    Output your answer DIRECTLY in clean, well-formatted Markdown.
    DO NOT wrap your response in JSON (do NOT output {"answer": ...}).
    Stream the response immediately in Markdown.
@@ -910,6 +914,7 @@ def build_nbn_status_prompt(
     nbn_data: Dict[str, Any],
     context_chunks: Optional[List[Dict]] = None,
     memory_context: str = "",
+    owner_name: Optional[str] = None,
 ) -> str:
     """
     Build prompt feeding verified, real-time MITS NbN Portal application status to the LLM.
@@ -917,7 +922,10 @@ def build_nbn_status_prompt(
     Mandates direct Markdown streaming without JSON envelopes.
     """
     import json
-    data_str = json.dumps(nbn_data, indent=2, default=str)
+    payload_data = dict(nbn_data)
+    if owner_name and "authenticated_student_name" not in payload_data:
+        payload_data["authenticated_student_name"] = owner_name
+    data_str = json.dumps(payload_data, indent=2, default=str)
 
     rag_section = ""
     if context_chunks:
@@ -941,11 +949,11 @@ def build_nbn_status_prompt(
 ══ INSTRUCTIONS ══
 Provide your response DIRECTLY in clean, well-formatted Markdown (do NOT output JSON).
 Stream the response immediately with:
-1. Application header (Student Name, Roll Number, Branch, Residence Type, Application ID, Overall Status, Submission Date).
+1. Application header (Student Name from `authenticated_student_name` / `student_info.name`, Roll Number, Branch, Residence Type, Application ID, Overall Status, Submission Date).
 2. A complete Markdown table with the exact clearance status, approving officer name, approval date/time, and dues for EVERY section listed in `section_wise_clearance`. If the student is a Day Scholar, do NOT include the Hostel section.
 3. Financial & Academic clearances summary (Total Dues, Project Submission, Caution Money).
 4. Explicit pending sections checklist and actionable next steps for the student.
-Never hallucinate or invent deadlines not in the data."""
+Never hallucinate or invent deadlines or attribute this record to any other student's name."""
 
     return prompt
 
@@ -955,12 +963,15 @@ async def generate_nbn_response_stream(
     nbn_data: Dict[str, Any],
     context_chunks: Optional[List[Dict]] = None,
     memory_context: str = "",
+    owner_name: Optional[str] = None,
 ) -> AsyncGenerator[str, None]:
     """
     Stream real-time NbN application status response via Groq directly in Markdown.
     Provides instant, token-by-token streaming with zero buffering delays.
     """
-    prompt = build_nbn_status_prompt(question, nbn_data, context_chunks, memory_context)
+    prompt = build_nbn_status_prompt(
+        question, nbn_data, context_chunks, memory_context, owner_name=owner_name
+    )
     model = settings.GROQ_MODEL
 
     try:

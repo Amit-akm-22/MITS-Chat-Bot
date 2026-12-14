@@ -259,12 +259,91 @@ class GraphExtractionLog(Base):
 
 # ── Chat ─────────────────────────────────────────────────
 
+class Conversation(Base):
+    """Persistent conversation container owned by an authenticated user or signed guest."""
+    __tablename__ = "conversations"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    title: Mapped[str] = mapped_column(String(255), nullable=False, default="New Conversation")
+    summary: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    summary_updated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    summary_last_message_id: Mapped[Optional[str]] = mapped_column(String(36), nullable=True)
+    summary_token_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    message_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+    last_message_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    deleted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+
+    messages: Mapped[List["ChatMessage"]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="ChatMessage.sequence_num"
+    )
+
+    __table_args__ = (
+        Index("ix_conversations_user_active", "user_id", "deleted_at", "last_message_at"),
+    )
+
+
+class ChatMessage(Base):
+    """Structured individual message inside a persistent conversation."""
+    __tablename__ = "chat_messages"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="CASCADE"), nullable=False, index=True
+    )
+    user_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(String(20), nullable=False)  # user | assistant | system | tool
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    metadata_json: Mapped[Optional[dict]] = mapped_column(JSON, nullable=True)
+    token_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    sequence_num: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+    conversation: Mapped["Conversation"] = relationship(back_populates="messages")
+
+    __table_args__ = (
+        Index("ix_chat_messages_conv_seq", "conversation_id", "sequence_num"),
+        Index("ix_chat_messages_user_created", "user_id", "created_at"),
+    )
+
+
+class UserMemory(Base):
+    """Long-term user-scoped semantic memory stored cleanly apart from MITS RAG knowledge."""
+    __tablename__ = "user_memories"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    memory_type: Mapped[str] = mapped_column(String(50), nullable=False, default="preference")
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    canonical_key: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
+    embedding = mapped_column(Vector(settings.EMBEDDING_DIMENSION), nullable=True)
+    importance_score: Mapped[float] = mapped_column(Float, default=0.6, nullable=False)
+    source_conversation_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
+
+    __table_args__ = (
+        Index("ix_user_memories_user_active", "user_id", "is_active"),
+        Index("ix_user_memories_canonical", "user_id", "canonical_key"),
+    )
+
+
 class ChatHistory(Base):
-    """Individual chat interaction log."""
+    """Individual chat interaction log (used by admin analytics, RLHF, and legacy audit)."""
     __tablename__ = "chat_history"
 
     id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
     session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    conversation_id: Mapped[Optional[str]] = mapped_column(
+        String(36), ForeignKey("conversations.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    user_id: Mapped[Optional[str]] = mapped_column(String(255), nullable=True, index=True)
     question: Mapped[str] = mapped_column(Text, nullable=False)
     answer: Mapped[str] = mapped_column(Text, nullable=False)
     intent: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)
@@ -492,6 +571,11 @@ async def init_db():
         await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
         # Create all tables
         await conn.run_sync(Base.metadata.create_all)
+        # Ensure HNSW vector index on user_memories exists
+        await conn.execute(text(
+            "CREATE INDEX IF NOT EXISTS ix_user_memories_embedding_hnsw "
+            "ON user_memories USING hnsw (embedding vector_cosine_ops)"
+        ))
 
 
 async def get_db() -> AsyncSession:

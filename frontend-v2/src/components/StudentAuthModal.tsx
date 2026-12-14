@@ -8,6 +8,7 @@ import {
 } from "lucide-react";
 import { motion, AnimatePresence } from "framer-motion";
 import { getApiUrl } from "@/lib/api-config";
+import { claimGuestConversations } from "@/lib/chat-api";
 
 export interface StudentUser {
   email: string;
@@ -64,6 +65,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
         const data = await res.json();
         localStorage.setItem("mits_student_token", data.token);
         localStorage.setItem("mits_student_user", JSON.stringify(data.user));
+        await claimGuestConversations().catch(() => {});
         onLoginSuccess(data.user, data.token);
         onClose();
       } catch (err: unknown) {

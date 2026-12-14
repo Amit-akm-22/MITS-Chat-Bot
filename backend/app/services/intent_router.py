@@ -134,6 +134,187 @@ DEPARTMENT_MAP = {
 }
 
 
+# Non-person tokens that commonly appear in NbN / NOC / No-Dues / Bonafide queries
+_NBN_NON_PERSON_WORDS = {
+    # Pronouns / self-references / prepositions / articles
+    "i", "me", "my", "mine", "myself", "we", "our", "ours", "you", "your", "yours",
+    "he", "him", "his", "she", "her", "hers", "they", "them", "their", "theirs",
+    "the", "a", "an", "this", "that", "these", "those", "it", "its",
+    "of", "for", "from", "to", "in", "at", "on", "with", "by", "about", "as", "into",
+    "mera", "meri", "mere", "mujhe", "apna", "apni", "apne", "hum", "humara", "humari",
+    # Action / question / filler words
+    "give", "get", "show", "tell", "check", "find", "fetch", "see", "view", "know",
+    "want", "need", "please", "pls", "plz", "kindly", "share", "send", "provide",
+    "what", "which", "where", "when", "why", "who", "whom", "whose", "how",
+    "is", "are", "was", "were", "be", "been", "has", "have", "had", "do", "does", "did",
+    "can", "could", "will", "would", "shall", "should", "may", "might", "if",
+    "explain", "describe", "list", "help", "regarding", "related", "between", "and", "or",
+    "many", "much", "long", "until", "till", "still", "already", "yet", "now", "today", "soon",
+    "any", "some", "all", "both", "new", "old", "last", "first", "next", "only", "also",
+    "batao", "bataiye", "bataye", "dikhao", "chahiye", "hua", "hui", "hoga", "hogi",
+    "hai", "hain", "tha", "thi", "the", "kya", "kab", "kaha", "kahan", "tak", "kitne",
+    "kitna", "ka", "ki", "ke", "ko", "se", "mein", "par", "pe", "bhai", "yaar", "sir", "mam",
+    # Honorifics (stripped when normalizing names)
+    "mr", "mrs", "ms", "miss", "dr", "prof", "shri", "smt", "er",
+    # NbN / document / status / processing terms
+    "noc", "no", "dues", "nodues", "bonafide", "bona", "fide", "nbn", "portal", "one", "desk",
+    "application", "applications", "app", "apps", "certificate", "certificates", "cert",
+    "clearance", "clearances", "status", "stage", "stages", "history", "progress",
+    "record", "records", "details", "detail", "info", "information", "report", "summary",
+    "approval", "approvals", "approved", "approve", "pending", "rejected", "reject",
+    "issued", "issue", "ready", "verified", "verification", "verify", "processing", "processed",
+    "working", "handling", "reviewing", "checking", "getting", "applying", "issuing",
+    "generating", "downloading", "uploading", "submitting", "completing", "clearing",
+    "updated", "updating", "current", "latest", "active", "recent", "earlier", "previous",
+    "own", "self", "overall", "complete", "full", "exact", "detailed", "fast", "quickly",
+    "days", "day", "remaining", "left", "deadline", "date", "time", "duration", "period",
+    "procedure", "process", "rules", "rule", "guidelines", "guideline", "steps", "step",
+    "documents", "document", "required", "require", "form", "forms", "apply", "submit", "submitted",
+    "objection", "validity", "valid", "format", "letter", "copy", "online", "offline",
+    # Purposes & college terms
+    "internship", "internships", "training", "summer", "winter", "industrial", "job",
+    "placement", "placements", "company", "organization", "firm",
+    "passport", "visa", "loan", "education", "educational", "scholarship", "bank",
+    "hostel", "library", "exam", "exams", "examination", "degree", "marksheet", "tc",
+    "department", "dept", "hod", "tnp", "t&p", "office", "accounts", "account",
+    "coordinator", "general", "registrar", "college", "institute", "university",
+    "mits", "gwalior", "student", "students", "candidate", "applicant", "user", "id",
+}
+
+_THIRD_PARTY_RELATION_RE = re.compile(
+    r"\b(?:my\s+friend|a\s+friend|friend(?:'s)?|dost|classmate|roommate|batchmate|"
+    r"brother|sister|cousin|someone\s+else(?:'s)?|another\s+student(?:'s)?|"
+    r"other\s+student(?:'s)?|other\s+person(?:'s)?|kisi\s+aur)\b",
+    re.IGNORECASE,
+)
+_EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
+_ROLL_NUMBER_RE = re.compile(r"\b(\d{4}[a-z]{2,5}\d{2,6}|\d{2}[a-z]{2,5}\d{1,4}[a-z]{0,4}\d{1,4})\b", re.IGNORECASE)
+_NBN_KEYWORD_BOUNDARY_RE = re.compile(
+    r"\b(?:noc|no[- ]?dues|nodues|bonafide|bona[- ]?fide|application|applications|certificate)\b",
+    re.IGNORECASE,
+)
+
+
+_LEADING_NAME_STRIP_WORDS = {
+    "the", "a", "an", "student", "candidate", "applicant",
+    "mr", "mrs", "ms", "miss", "dr", "prof", "shri", "smt", "er",
+}
+
+
+def _clean_person_name_tokens(raw_phrase: str) -> Optional[List[str]]:
+    """
+    Extract clean name tokens from a candidate phrase.
+    Strips only articles/titles (never 'my', 'internship', etc.) before collecting
+    contiguous alphabetic non-stopword tokens.
+    Returns 1..4 lowercase tokens, or None if not a valid person name.
+    """
+    cleaned = re.sub(r"['’]s\b", "", raw_phrase.lower())
+    words = re.findall(r"[a-z]+", cleaned)
+    if not words:
+        return None
+
+    # Strip only leading articles/honorifics (e.g. "the", "mr", "dr"), NOT "my" or "internship"
+    while words and words[0] in _LEADING_NAME_STRIP_WORDS:
+        words.pop(0)
+    if not words:
+        return None
+
+    # Collect contiguous non-person-stopword tokens; stop if another non-person marker appears
+    name_tokens: List[str] = []
+    for w in words:
+        if w in _NBN_NON_PERSON_WORDS:
+            break
+        name_tokens.append(w)
+
+    if not (1 <= len(name_tokens) <= 4):
+        return None
+    if not all(len(t) >= 2 for t in name_tokens):
+        return None
+    if not any(len(t) >= 3 for t in name_tokens):
+        return None
+    return name_tokens
+
+
+def extract_nbn_target_subject(question: str) -> Optional[Dict[str, str]]:
+    """
+    Detect if an NbN status query targets a specific person, roll number, email,
+    or third-party relationship (e.g. "noc status of ayan ahmed khan", "my friend's no dues").
+
+    Returns None when the query refers only to the user themselves ("my noc status")
+    or contains no identifiable target subject.
+    """
+    if not question or not question.strip():
+        return None
+
+    q = question.strip()
+
+    # 1. Explicit third-party reference ("my friend", "another student", "someone else")
+    rel_match = _THIRD_PARTY_RELATION_RE.search(q)
+    if rel_match:
+        phrase = rel_match.group(0).strip()
+        return {"kind": "third_party", "value": phrase.lower(), "raw": phrase}
+
+    # 2. Explicit email address in query
+    email_match = _EMAIL_RE.search(q)
+    if email_match:
+        email = email_match.group(0).strip()
+        return {"kind": "email", "value": email.lower(), "raw": email}
+
+    # 3. Explicit MITS roll / enrollment number (exclude NOC-XXX / ND-XXX application IDs)
+    q_without_app_ids = re.sub(r"\b(?:noc|nd|bon)-[a-z0-9-]+\b", " ", q, flags=re.IGNORECASE)
+    roll_match = _ROLL_NUMBER_RE.search(q_without_app_ids)
+    if roll_match:
+        roll = roll_match.group(1).strip()
+        return {"kind": "roll_number", "value": roll.lower(), "raw": roll}
+
+    # 4a. Preposition target: "... of <name>" or "... for <name>"
+    # Skip "for" when immediately preceded by purpose nouns like "internship for ..."
+    for m in re.finditer(
+        r"(?<!internship\s)(?<!training\s)\b(?:of|for|about)\s+([A-Za-z][A-Za-z.\s'’-]{1,60})",
+        q,
+        re.IGNORECASE,
+    ):
+        tokens = _clean_person_name_tokens(m.group(1))
+        if tokens:
+            val = " ".join(tokens)
+            return {"kind": "name", "value": val, "raw": val.title()}
+
+    # 4b. Possessive / Hinglish "ka/ki/ke": "<name>'s noc" or "<name> ka no dues"
+    for m in re.finditer(
+        r"([A-Za-z][A-Za-z.\s]{1,50}?)\s*(?:['’]s|\bka\b|\bki\b|\bke\b)\s+"
+        r"(?:the\s+)?(?:noc|no[- ]?dues|nodues|bonafide|bona[- ]?fide|status|application|certificate)",
+        q,
+        re.IGNORECASE,
+    ):
+        # Take tokens right before 's / ka / ki / ke by finding the trailing contiguous non-stopword slice
+        raw_words = re.findall(r"[a-z]+", m.group(1).lower())
+        trailing: List[str] = []
+        for w in reversed(raw_words):
+            if w in _NBN_NON_PERSON_WORDS:
+                break
+            trailing.insert(0, w)
+        if 1 <= len(trailing) <= 4 and all(len(t) >= 2 for t in trailing) and any(len(t) >= 3 for t in trailing):
+            val = " ".join(trailing)
+            return {"kind": "name", "value": val, "raw": val.title()}
+
+    # 4c. Name placed directly before NbN keyword without preposition: "ayan ahmed khan noc status"
+    kw_match = _NBN_KEYWORD_BOUNDARY_RE.search(q)
+    if kw_match:
+        prefix = q[:kw_match.start()].strip()
+        if prefix:
+            raw_words = re.findall(r"[a-z]+", prefix.lower())
+            trailing = []
+            for w in reversed(raw_words):
+                if w in _NBN_NON_PERSON_WORDS:
+                    break
+                trailing.insert(0, w)
+            if 1 <= len(trailing) <= 4 and all(len(t) >= 2 for t in trailing) and any(len(t) >= 3 for t in trailing):
+                val = " ".join(trailing)
+                return {"kind": "name", "value": val, "raw": val.title()}
+
+    return None
+
+
 def _matches_any(patterns: List[str], text: str) -> bool:
     return any(re.search(p, text, re.IGNORECASE) for p in patterns)
 
@@ -195,13 +376,21 @@ def classify_intent(question: str) -> Dict[str, Any]:
     has_bonafide = bool(re.search(r"\bbonafide\b|\bbona fide\b", q_lower))
     has_all_apps = bool(re.search(r"\bapplications\b|\bapplication status\b|\ball applications\b|\bkya kya apply\b", q_lower))
 
-    # Detect if query explicitly asks about personal status even without explicit "my"
-    # e.g., "is my certificate ready?", "no dues approve hua kya?", "how many days remaining for no dues?"
+    # Detect if query explicitly asks about personal status OR targets a specific person's NbN status
+    nbn_target = (
+        extract_nbn_target_subject(question)
+        if (has_no_dues or has_noc or has_bonafide or has_all_apps)
+        else None
+    )
     status_inquiry = bool(re.search(
         r"(?:kaha tak|approve hua|approve ho gaya|status|pending|remaining|left|kitne din|kab tak|ready|kya hua)",
         q_lower
     ))
-    is_personal_inquiry = is_personal or (status_inquiry and (has_no_dues or has_noc or has_bonafide or has_all_apps))
+    is_personal_inquiry = (
+        is_personal
+        or (nbn_target is not None)
+        or (status_inquiry and (has_no_dues or has_noc or has_bonafide or has_all_apps))
+    )
 
     if is_personal_inquiry:
         # Check for MIXED_QUERY: Wants both college procedural explanation AND personal status
@@ -225,6 +414,7 @@ def classify_intent(question: str) -> Dict[str, Any]:
                 "is_personal_nbn": True,
                 "is_mixed": True,
                 "nbn_tool": tool,
+                "nbn_target": nbn_target,
             }
 
         # Individual NbN live status categories
@@ -238,6 +428,7 @@ def classify_intent(question: str) -> Dict[str, Any]:
                 "is_personal_nbn": True,
                 "is_mixed": False,
                 "nbn_tool": "get_no_dues_status",
+                "nbn_target": nbn_target,
             }
         elif has_noc:
             return {
@@ -249,6 +440,7 @@ def classify_intent(question: str) -> Dict[str, Any]:
                 "is_personal_nbn": True,
                 "is_mixed": False,
                 "nbn_tool": "get_noc_status",
+                "nbn_target": nbn_target,
             }
         elif has_bonafide:
             return {
@@ -260,6 +452,7 @@ def classify_intent(question: str) -> Dict[str, Any]:
                 "is_personal_nbn": True,
                 "is_mixed": False,
                 "nbn_tool": "get_bonafide_status",
+                "nbn_target": nbn_target,
             }
         elif has_all_apps or "application" in q_lower or "certificate" in q_lower:
             return {
@@ -271,6 +464,7 @@ def classify_intent(question: str) -> Dict[str, Any]:
                 "is_personal_nbn": True,
                 "is_mixed": False,
                 "nbn_tool": "get_application_history",
+                "nbn_target": nbn_target,
             }
 
     # 4. Standard College Information Intent (RAG)

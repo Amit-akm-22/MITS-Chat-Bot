@@ -99,6 +99,7 @@ async def nbn_oauth_callback(
         params = {"nbn_linked": "true"}
         if result.get("session_id"):
             params["session_id"] = result["session_id"]
+            params["conversation_id"] = result["session_id"]
         if result.get("student_name"):
             params["student_name"] = result["student_name"]
         if result.get("pending_query"):
