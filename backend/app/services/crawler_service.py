@@ -304,12 +304,11 @@ class SmartCrawler:
                     "crawl4ai imported without BrowserConfig/CrawlerRunConfig — "
                     "using legacy single-arg API"
                 )
-            except ImportError as exc:
-                logger.error(
-                    "crawl4ai is not installed. Install with: pip install crawl4ai==0.4.248 "
-                    "then run: playwright install chromium"
+            except ImportError:
+                logger.warning(
+                    "crawl4ai not installed — falling back to httpx + trafilatura crawler."
                 )
-                raise RuntimeError("crawl4ai not installed") from exc
+                return await self._crawl_with_httpx(queue, set())
 
         # Build configs
         if _crawl4ai_full and BrowserConfig is not None:
@@ -422,6 +421,64 @@ class SmartCrawler:
         logger.info(f"PDFs discovered  : {len(self.pdf_urls)}")
         logger.info(f"Errors           : {len(self.errors)}")
 
+        return self.scraped_pages
+
+    async def _crawl_with_httpx(self, queue: deque, visited: Set[str]) -> List[Dict]:
+        """Lightweight httpx + BeautifulSoup + trafilatura fallback when Crawl4AI is unavailable."""
+        from bs4 import BeautifulSoup
+
+        async with httpx.AsyncClient(
+            timeout=REQUEST_TIMEOUT,
+            follow_redirects=True,
+            verify=self.verify_ssl,
+            headers={"User-Agent": "Mozilla/5.0 (compatible; MITS-AI-Bot/2.0)"},
+        ) as client:
+            while queue and len(self.scraped_pages) < self.max_pages and len(visited) < MAX_QUEUE_SIZE:
+                url = queue.popleft()
+                norm_url = _normalize_url(url)
+                if norm_url in visited or not _is_allowed_domain(norm_url):
+                    continue
+                visited.add(norm_url)
+
+                try:
+                    resp = await client.get(norm_url)
+                    ctype = resp.headers.get("content-type", "").lower()
+                    if "application/pdf" in ctype or norm_url.lower().endswith(".pdf"):
+                        if norm_url not in self.pdf_urls:
+                            self.pdf_urls.append(norm_url)
+                        continue
+                    if "text/html" not in ctype:
+                        continue
+
+                    html = resp.text
+                    soup = BeautifulSoup(html, "lxml")
+                    title = (soup.title.string.strip() if soup.title and soup.title.string else "") or norm_url
+                    text = trafilatura.extract(html, include_tables=True, include_links=False) or ""
+                    if len(text.strip()) >= MIN_TEXT_LENGTH:
+                        self.scraped_pages.append({
+                            "url": norm_url,
+                            "title": title[:300],
+                            "text": text.strip(),
+                            "content_hash": hashlib.md5(text.strip().encode("utf-8")).hexdigest(),
+                            "crawled_at": datetime.now(timezone.utc).isoformat(),
+                        })
+
+                    for a in soup.find_all("a", href=True):
+                        nxt = _normalize_url(urljoin(norm_url, a["href"]))
+                        if nxt not in visited and _is_allowed_domain(nxt):
+                            if nxt.lower().endswith(".pdf"):
+                                if nxt not in self.pdf_urls:
+                                    self.pdf_urls.append(nxt)
+                            else:
+                                queue.append(nxt)
+                except Exception as e:
+                    self.errors.append({"url": norm_url, "error": f"httpx: {e}"})
+
+                delay_sec = getattr(self, "delay", getattr(settings, "SCRAPER_DELAY", 1.0))
+                if delay_sec > 0:
+                    await asyncio.sleep(delay_sec)
+
+        logger.info(f"httpx fallback crawl finished: {len(self.scraped_pages)} pages, {len(self.pdf_urls)} PDFs")
         return self.scraped_pages
 
     # ── Private helpers ──────────────────────────────────
