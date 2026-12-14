@@ -17,7 +17,7 @@ from app.models.schemas import (
     TokenResponse, FAQCreate, FAQUpdate, FAQResponse, AnalyticsOverview,
     GoogleVerifyRequest, GoogleAuthResponse
 )
-from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk
+from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk, RLEvent, CrawlLog
 from app.core.security import create_access_token, authenticate_admin
 from app.config import get_settings
 
@@ -114,9 +114,9 @@ async def verify_google_credential(body: GoogleVerifyRequest):
                 detail="Google email is not verified",
             )
 
-        # Check allowed emails whitelist if configured
+        # Fail closed: require explicit GOOGLE_ALLOWED_EMAILS whitelist for admin Google OAuth
         allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
-        if allowed and email not in allowed:
+        if not allowed or email not in allowed:
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Email '{email}' is not authorized for admin access",
@@ -532,7 +532,111 @@ async def get_failed_queries(
     ]
 
 
+@router.get("/rl-audit")
+async def get_rl_audit(
+    limit: int = 100,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin),
+):
+    """Return continuous RL reward/penalty audit ledger and top affected chunks."""
+    events_res = await db.execute(
+        select(RLEvent).order_by(desc(RLEvent.created_at)).limit(limit)
+    )
+    events = events_res.scalars().all()
+
+    total = len(events)
+    positive = sum(1 for e in events if e.reward > 0)
+    negative = sum(1 for e in events if e.reward < 0)
+    evictions = sum(1 for e in events if e.cache_evicted)
+    avg_reward = round(sum(e.reward for e in events) / total, 3) if total else 0.0
+
+    pos_chunks_res = await db.execute(
+        select(DocumentChunk)
+        .where(DocumentChunk.rl_reward > 1.0)
+        .order_by(desc(DocumentChunk.rl_reward))
+        .limit(5)
+    )
+    neg_chunks_res = await db.execute(
+        select(DocumentChunk)
+        .where(DocumentChunk.rl_reward < 1.0)
+        .order_by(DocumentChunk.rl_reward)
+        .limit(5)
+    )
+
+    return {
+        "summary": {
+            "total_events": total,
+            "positive_events": positive,
+            "negative_events": negative,
+            "cache_evictions": evictions,
+            "avg_reward": avg_reward,
+        },
+        "events": [
+            {
+                "id": e.id,
+                "chat_id": e.chat_id,
+                "session_id": e.session_id,
+                "user_identifier": e.user_identifier,
+                "intent": e.intent or "general",
+                "rating": e.rating,
+                "reward": e.reward,
+                "reward_delta": e.reward_delta,
+                "chunks_affected": e.chunks_affected,
+                "cache_evicted": e.cache_evicted,
+                "feedback_text": e.feedback_text,
+                "created_at": e.created_at.isoformat() if e.created_at else None,
+            }
+            for e in events
+        ],
+        "top_rewarded_chunks": [
+            {
+                "id": c.id,
+                "filename": c.filename or "Unknown",
+                "rl_reward": c.rl_reward,
+                "positive_count": c.rl_positive_count,
+                "negative_count": c.rl_negative_count,
+                "preview": c.chunk_text[:120],
+            }
+            for c in pos_chunks_res.scalars().all()
+        ],
+        "top_penalized_chunks": [
+            {
+                "id": c.id,
+                "filename": c.filename or "Unknown",
+                "rl_reward": c.rl_reward,
+                "positive_count": c.rl_positive_count,
+                "negative_count": c.rl_negative_count,
+                "preview": c.chunk_text[:120],
+            }
+            for c in neg_chunks_res.scalars().all()
+        ],
+    }
+
+
 # ── Document Management ────────────────────────────────────
+
+@router.get("/crawl-logs")
+async def get_crawl_logs(
+    limit: int = 10,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin),
+):
+    """Return recent web crawl runs (nightly 12 AM & manual)."""
+    res = await db.execute(select(CrawlLog).order_by(desc(CrawlLog.created_at)).limit(limit))
+    return [
+        {
+            "id": r.id,
+            "trigger": r.trigger,
+            "pages_processed": r.pages_processed,
+            "chunks_indexed": r.chunks_indexed,
+            "errors": r.errors,
+            "elapsed_seconds": r.elapsed_seconds,
+            "summary": r.summary,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in res.scalars().all()
+    ]
+
 
 @router.get("/documents")
 async def list_documents(

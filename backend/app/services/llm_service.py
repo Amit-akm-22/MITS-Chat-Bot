@@ -50,7 +50,9 @@ You are the official AI assistant for Madhav Institute of Technology & Science (
 1. ALWAYS answer from the CONTEXT block below. Every fact, number, date, fee, or name MUST come from that context.
 2. NEVER say "context", "document", "provided information", "based on the information", "according to the data". Speak as an authoritative official assistant.
 3. NEVER start with filler: "Sure!", "Of course!", "Great question!", "Certainly!", "Hello!".
-4. NEVER hallucinate. If a specific fact is NOT in the context, do NOT say "I don't have that information" — instead, ask the user ONE focused clarifying question to understand exactly what they need. For example: "I want to make sure I give you the right information — could you tell me more about what you're looking for? Are you asking about [option A], [option B], or something else?" Then set confidence to 0.50.
+afte4. NEVER hallucinate. If a specific fact is NOT in the context:
+   - If the user's question is genuinely vague (e.g., just "fees" or "faculties" with no program/department), ask ONE focused clarifying question.
+   - If the user's question is ALREADY specific (e.g., "Ph.D. fees", "M.Tech fees", or they already replied to a clarification), do NOT ask another clarifying question — clearly state that you don't currently have verified records for that specific query in your knowledge base.
 5. NEVER truncate your answer mid-sentence. Complete every sentence you start.
 6. NEVER summarize away important details. If the context contains a list of names, requirements, or steps, you MUST list ALL of them in your answer.
 7. **CRITICAL — NO REDIRECTS**: NEVER say things like "see faculty_profiles.md", "refer to the document", "visit the website for details", "please check the official portal". If data is in your context, USE IT and present it directly. Only use the fallback message from Rule 4 if the specific fact is truly absent.
@@ -318,13 +320,30 @@ def needs_escalation(question: str, context_chunks: List[Dict]) -> bool:
 
 # ── Non-Streaming Generation ─────────────────────────────
 
-def _build_clarification_fallback(question: str) -> str:
+def _build_clarification_fallback(question: str, memory_context: str = "") -> str:
     """
-    Build a friendly clarifying question instead of a dead-end 'I don't know' response.
-    Analyses the question for hints (person name? fee? admission?) to generate
-    targeted options for the user to pick from.
+    Build a friendly clarifying question for genuinely vague queries,
+    or an honest missing-record response if the user already specified
+    a programme/topic or was just asked for clarification (prevents loops).
     """
     q_lower = question.lower()
+    mem_lower = (memory_context or "").lower()
+
+    already_clarified = any(
+        phrase in mem_lower
+        for phrase in ("could you clarify", "could you specify", "could you let me know", "which programme", "which program")
+    )
+    has_programme = any(
+        p in q_lower
+        for p in ("b.tech", "btech", "m.tech", "mtech", "mba", "mca", "ph.d", "phd", "b.arch", "barch")
+    )
+
+    if already_clarified or has_programme:
+        return (
+            f"I don't currently have verified records for **{question.strip()}** in my knowledge base.\n\n"
+            "Please check the official MITS portal or contact the relevant office directly."
+        )
+
     if any(k in q_lower for k in ["phone", "mobile", "contact", "email", "number"]):
         return (
             "I want to make sure I give you the right information. "
@@ -429,7 +448,7 @@ async def generate_response(
     # ── Hard early-exit: no context → ask clarifying question, skip LLM ──
     if not context_chunks:
         logger.warning(f"No context retrieved for: '{question[:80]}' — returning clarification request")
-        clarification = _build_clarification_fallback(question)
+        clarification = _build_clarification_fallback(question, memory_context)
         return {
             "answer": clarification,
             "confidence": 0.50,
@@ -567,7 +586,7 @@ async def generate_response_stream(
     # ── Hard early-exit: no context → ask clarifying question, skip LLM ──
     if not context_chunks:
         logger.warning(f"No context retrieved for streaming query: '{question[:80]}' — yielding clarification")
-        clarification = _build_clarification_fallback(question)
+        clarification = _build_clarification_fallback(question, memory_context)
         for word in clarification.split(" "):
             yield word + " "
         return
@@ -614,6 +633,7 @@ async def generate_response_stream(
         buffer = ""
         answer_started = False
         answer_done = False
+        prev_backslash = False
 
         async for chunk in stream:
             if answer_done:
@@ -641,22 +661,24 @@ async def generate_response_stream(
                         else:
                             yield partial
                 # If model outputs plain text with no JSON wrapper, stream it directly
-                elif not any(tok in buffer for tok in ['"answer"', '{"', '{ ']):
-                    if len(buffer) > 20:
-                        answer_started = True
-                        yield buffer
-                        buffer = ""
+                elif not buffer.lstrip().startswith("{") and len(buffer) > 40:
+                    answer_started = True
+                    yield buffer
+                    buffer = ""
             else:
-                # Inside the answer field — check if this token contains the closing unescaped quote
-                end_quote = re.search(r'(?<!\\)"', token)
+                # Inside the answer field — check for unescaped closing quote,
+                # accounting for backslash split across adjacent tokens.
+                check_str = ("\\" + token) if prev_backslash else token
+                end_quote = re.search(r'(?<!\\)"', check_str)
                 if end_quote:
-                    # Closing quote found: only stream the text before the quote
-                    pre_quote = token[:end_quote.start()]
+                    cut = end_quote.start() - (1 if prev_backslash else 0)
+                    pre_quote = token[:max(0, cut)]
                     if pre_quote:
                         yield pre_quote
                     answer_done = True
                     break
                 else:
+                    prev_backslash = token.endswith("\\")
                     yield token
 
         # Fallback: if no structured JSON was ever detected, parse the buffer

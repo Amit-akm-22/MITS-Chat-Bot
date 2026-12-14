@@ -88,6 +88,10 @@ class DocumentChunk(Base):
     # ── Golden Knowledge fields ──────────────────────────
     trust_score: Mapped[float] = mapped_column(Float, default=0.5, nullable=False)
     source_type: Mapped[str] = mapped_column(String(30), default="web_crawl", nullable=False, index=True)
+    # ── RL Feedback Bandit fields ────────────────────────
+    rl_reward: Mapped[float] = mapped_column(Float, default=1.0, nullable=False)
+    rl_positive_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    rl_negative_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     document: Mapped["Document"] = relationship(back_populates="chunks")
@@ -288,6 +292,38 @@ class ChatFeedback(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
     chat: Mapped["ChatHistory"] = relationship(back_populates="feedback")
+
+
+class RLEvent(Base):
+    """Audit ledger of every RL reward/penalty event triggered by user feedback."""
+    __tablename__ = "rl_events"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    chat_id: Mapped[str] = mapped_column(String(36), ForeignKey("chat_history.id", ondelete="CASCADE"), index=True)
+    session_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
+    user_identifier: Mapped[str] = mapped_column(String(120), default="anonymous", nullable=False)
+    intent: Mapped[Optional[str]] = mapped_column(String(50), nullable=True, index=True)
+    rating: Mapped[int] = mapped_column(Integer, nullable=False)
+    reward: Mapped[float] = mapped_column(Float, nullable=False)
+    reward_delta: Mapped[float] = mapped_column(Float, nullable=False)
+    chunks_affected: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    cache_evicted: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    feedback_text: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class CrawlLog(Base):
+    """History of web crawl runs (nightly 12 AM & manual) for admin visibility."""
+    __tablename__ = "crawl_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    trigger: Mapped[str] = mapped_column(String(30), default="manual", nullable=False)
+    pages_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    chunks_indexed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    elapsed_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    summary: Mapped[str] = mapped_column(String(200), default="Completed", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
 # ── FAQ ──────────────────────────────────────────────────

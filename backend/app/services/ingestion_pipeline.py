@@ -591,6 +591,24 @@ async def crawl_and_ingest(
         f"Crawl+Ingest complete: {pages_processed} pages, {total_chunks} chunks, "
         f"{result['pdf_urls_found']} PDFs found, {result['errors']} errors ({elapsed}s)"
     )
+    try:
+        from app.models.database import CrawlLog
+        summary_msg = (
+            f"Added {total_chunks} new chunk(s) from {pages_processed} page(s)"
+            if total_chunks > 0
+            else f"No new updates ({pages_processed} page(s) checked)"
+        )
+        db.add(CrawlLog(
+            trigger="scheduled_or_manual",
+            pages_processed=pages_processed,
+            chunks_indexed=total_chunks,
+            errors=result["errors"],
+            elapsed_seconds=elapsed,
+            summary=summary_msg,
+        ))
+        await db.commit()
+    except Exception as log_err:
+        logger.warning(f"Failed to save CrawlLog: {log_err}")
     return result
 
 

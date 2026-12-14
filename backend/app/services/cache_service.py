@@ -152,3 +152,34 @@ async def invalidate_cache():
             logger.info("Invalidated Semantic Cache table")
     except Exception as e:
         logger.warning(f"Semantic cache invalidation error: {e}")
+
+
+async def invalidate_cached_response(question: str, db=None):
+    """Evict a specific question from both L1 Redis cache and L2 SemanticCache."""
+    if not question:
+        return
+    client = await get_redis()
+    if client:
+        try:
+            key = _cache_key(question)
+            await client.delete(key)
+            logger.info(f"Evicted L1 Redis cache for question: '{question[:60]}'")
+        except Exception as e:
+            logger.warning(f"L1 cache eviction error: {e}")
+
+    norm = _normalise_question(question)
+    try:
+        if db is not None:
+            await db.execute(
+                text("DELETE FROM semantic_cache WHERE LOWER(question) = :q"),
+                {"q": norm},
+            )
+        else:
+            async with async_session() as session:
+                await session.execute(
+                    text("DELETE FROM semantic_cache WHERE LOWER(question) = :q"),
+                    {"q": norm},
+                )
+                await session.commit()
+    except Exception as e:
+        logger.warning(f"L2 semantic cache eviction error: {e}")

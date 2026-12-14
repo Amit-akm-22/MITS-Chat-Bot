@@ -137,6 +137,7 @@ function ThinkingIndicator() {
 
 interface Message {
   id: string;
+  chatId?: string;
   role: "user" | "bot";
   content: string;
   isStreaming?: boolean;
@@ -671,9 +672,10 @@ export function ChatComponent() {
         }
       };
 
+      let serverChatId: string | undefined;
       while (true) {
         if (controller.signal.aborted) {
-          reader.cancel().catch(() => {});
+          reader.cancel().catch(() => { });
           break;
         }
         const { done, value: chunk } = await reader.read();
@@ -685,6 +687,17 @@ export function ChatComponent() {
           if (data.trim() === "[DONE]") {
             if (speechSynthesisActive) speakText(clean(full));
             continue;
+          }
+          if (data.trim().startsWith("{") && data.includes('"type": "meta"')) {
+            try {
+              const meta = JSON.parse(data);
+              if (meta?.type === "meta" && meta?.chat_id) {
+                serverChatId = meta.chat_id;
+                continue;
+              }
+            } catch {
+              // ignore non-meta JSON
+            }
           }
           const token = data.replace(/\\n/g, "\n");
           full += token;
@@ -709,8 +722,8 @@ export function ChatComponent() {
         setMessages((p) =>
           p.map((m) =>
             m.id === botId
-              ? { ...m, content: finalContent || full, isStreaming: false, suggested_followups: followups.length ? followups : undefined }
-              : m
+                ? { ...m, chatId: serverChatId, content: finalContent || full, isStreaming: false, suggested_followups: followups.length ? followups : undefined }
+                : m
           )
         );
       }
@@ -764,11 +777,11 @@ export function ChatComponent() {
 
     // 3. Unescape all escaped newlines (\n, \\n, \r\n, etc.) and escaped quotes
     s = s.replace(/\\r\\n/g, "\n")
-         .replace(/\\n/g, "\n")
-         .replace(/\\\\n/g, "\n")
-         .replace(/\\\s*n/g, "\n")
-         .replace(/\\"/g, '"')
-         .replace(/\\'/g, "'");
+      .replace(/\\n/g, "\n")
+      .replace(/\\\\n/g, "\n")
+      .replace(/\\\s*n/g, "\n")
+      .replace(/\\"/g, '"')
+      .replace(/\\'/g, "'");
 
     // 4. Convert any raw <br> or <br/> tags into clean spaces/newlines so literal tags don't show in tables
     s = s.replace(/<br\s*\/?>/gi, " ");
@@ -1220,7 +1233,7 @@ export function ChatComponent() {
                       {/* Feedback */}
                       {msg.role === "bot" && !msg.isStreaming && msg.question && (
                         <div className="zen-feedback-wrap">
-                          <FeedbackPanel chatId={sessionId} />
+                          <FeedbackPanel chatId={msg.chatId || sessionId} />
                         </div>
                       )}
 

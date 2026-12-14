@@ -322,22 +322,10 @@ def correct_spelling(text: str) -> Tuple[str, List[Tuple[str, str]]]:
             corrections.append((word, replacement))
             continue
 
-        # ── Use pyspellchecker if available ───────────────────────────────
-        # Only correct lowercase words (all-lowercase = likely a typo, not a name)
-        if _spell and not word.isdigit() and len(word) > 3 and word.islower():
-            if lower_word in _spell:
-                corrected_words.append(token)
-            else:
-                candidate = _spell.correction(lower_word)
-                if candidate and candidate != lower_word:
-                    # Only accept corrections that are close in length
-                    if abs(len(candidate) - len(lower_word)) <= 2:
-                        corrected_words.append(f"{prefix}{candidate}{suffix}")
-                        corrections.append((word, candidate))
-                        continue
-                corrected_words.append(token)
-        else:
-            corrected_words.append(token)
+        # Skip aggressive pyspellchecker guessing on unknown words (it mangles Indian
+        # faculty/student names like "Puneet Johari" -> "Punnet Mohair").
+        # Domain typos are already handled deterministically by COMMON_COLLEGE_TYPOS above.
+        corrected_words.append(token)
 
     return " ".join(corrected_words), corrections
 

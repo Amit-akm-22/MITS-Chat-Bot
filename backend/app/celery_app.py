@@ -34,6 +34,10 @@ celery_app.conf.update(
 # ── Scheduled jobs (requires `celery -A app.celery_app beat`) ──────────────
 # Nightly knowledge-graph maintenance at 02:30 Asia/Kolkata.
 celery_app.conf.beat_schedule = {
+    "nightly-web-recrawl": {
+        "task": "app.celery_app.nightly_web_crawl_task",
+        "schedule": crontab(hour=0, minute=0),
+    },
     "nightly-graph-maintenance": {
         "task": "app.celery_app.graph_maintenance_task",
         "schedule": crontab(hour=2, minute=30),
@@ -70,6 +74,25 @@ def extract_graph_task(self, document_id: str, force: bool = False):
         return {"status": "success", **result}
     except Exception as exc:
         self.retry(exc=exc, countdown=60)
+
+
+@celery_app.task(bind=True, max_retries=1)
+def nightly_web_crawl_task(self):
+    """Nightly 12:00 AM recrawl of MITS website (deduplicated by content_hash)."""
+    import asyncio
+    from app.models.database import async_session
+    from app.services.ingestion_pipeline import crawl_and_ingest
+
+    async def _run():
+        async with async_session() as db:
+            return await crawl_and_ingest(db, max_pages=settings.SCRAPER_MAX_PAGES)
+
+    try:
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        return {"status": "success", **loop.run_until_complete(_run())}
+    except Exception as exc:
+        self.retry(exc=exc, countdown=300)
 
 
 @celery_app.task(bind=True, max_retries=1)
