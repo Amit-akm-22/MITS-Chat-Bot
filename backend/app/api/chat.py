@@ -979,7 +979,7 @@ async def submit_feedback(
     cache_evicted = False
     if feedback.rating <= 2:
         from app.services.cache_service import invalidate_cached_response
-        await invalidate_cached_response(history_record.question, db)
+        await invalidate_cached_response(history_record.question)
         cache_evicted = True
         logger.warning(
             f"LOW QUALITY RESPONSE flagged | session/chat={chat_id} | actual_chat_id={actual_chat_id} | "
