@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network, Award } from "lucide-react";
+import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network, Award, TrendingUp } from "lucide-react";
 import { AdminLogin } from "@/components/admin/AdminLogin";
 import { AnalyticsPanel } from "@/components/admin/AnalyticsPanel";
 import { ChatHistoryPanel } from "@/components/admin/ChatHistoryPanel";
@@ -182,7 +182,7 @@ export default function AdminDashboard() {
                 : "hover:bg-white/5 hover:text-white border border-transparent"
             }`}
           >
-            <Award className={`w-5 h-5 ${activeTab === "rl_audit" ? "text-violet-400" : "text-slate-400"}`} />
+            <TrendingUp className={`w-5 h-5 ${activeTab === "rl_audit" ? "text-violet-400" : "text-slate-400"}`} />
             <span className="font-semibold text-sm">RL Rewards &amp; Audit</span>
           </button>
 
