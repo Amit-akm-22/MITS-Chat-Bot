@@ -116,7 +116,10 @@
 git clone https://github.com/Amit-akm-22/MITS-Chat-Bot.git
 cd MITS-Chat-Bot
 cp backend/.env.example backend/.env
+# Add your GROQ_API_KEY and ADMIN_PASSWORD in backend/.env
 docker compose up -d --build
+docker exec -it mits-ollama ollama pull nomic-embed-text
+docker compose restart backend celery-worker
 ```
 
 | Service | URL |
@@ -177,7 +180,8 @@ MITS-Chat-Bot/
 
 Contributions are always welcome — fork the repo, create a feature branch, and open a Pull Request!
 
-**Maintainer:** [Amit Manmode](https://github.com/Amit-akm-22) • **MITS Gwalior** • [LinkedIn](YOUR_LINKEDIN_URL)
+**Maintainer:** [Amit Manmode](https://github.com/Amit-akm-22) • **MITS Gwalior** • [LinkedIn](YOUR_LINKEDIN_URL)  
+**Core Contributors:** [Unnati Jadon](https://github.com/Unnati1007) *(Closed-Loop RL Feedback, Nightly Auto-Crawler, Security Hardening & Admin UI)*
 
 <br/>
 
