@@ -18,6 +18,8 @@ export default function AdminDashboard() {
   const [sessionExpired, setSessionExpired] = useState(false);
   const [oauthError, setOauthError] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "ragas" | "rl_audit" | "sandbox" | "langfuse">("analytics");
+  const [notifOpen, setNotifOpen] = useState(false);
+  const [alerts, setAlerts] = useState<Array<{ id: string; user_identifier: string; intent: string; rating: number; feedback_text?: string | null; cache_evicted: boolean }>>([]);
 
   useEffect(() => {
     // Check if token or error was passed in URL query (e.g. from Google OAuth callback)
@@ -263,11 +265,58 @@ export default function AdminDashboard() {
               Manage and monitor the MITS AI ecosystem.
             </p>
           </div>
-          <div className="flex items-center gap-4">
-            <button className="w-10 h-10 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-full flex items-center justify-center transition-colors relative">
+          <div className="flex items-center gap-4 relative">
+            <button
+              onClick={async () => {
+                const next = !notifOpen;
+                setNotifOpen(next);
+                if (next && token) {
+                  try {
+                    const res = await fetch(`${process.env.NEXT_PUBLIC_API_URL || "http://localhost:8100/api"}/admin/rl-audit?limit=10`, {
+                      headers: { Authorization: `Bearer ${token}` },
+                    });
+                    if (res.ok) {
+                      const d = await res.json();
+                      setAlerts((d.events || []).filter((e: { reward: number }) => e.reward < 0).slice(0, 5));
+                    }
+                  } catch {
+                    // ignore
+                  }
+                }
+              }}
+              className="w-10 h-10 bg-slate-100 hover:bg-slate-200 text-slate-600 rounded-full flex items-center justify-center transition-colors relative"
+            >
               <Bell className="w-5 h-5" />
-              <span className="absolute top-2 right-2.5 w-2 h-2 bg-blue-500 rounded-full border-2 border-white"></span>
+              <span className={`absolute top-2 right-2.5 w-2 h-2 rounded-full border-2 border-white ${alerts.length > 0 ? "bg-rose-500" : "bg-blue-500"}`}></span>
             </button>
+            {notifOpen && (
+              <div className="absolute right-0 top-12 w-80 bg-white border border-slate-200 rounded-xl shadow-xl z-50 overflow-hidden">
+                <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-800 uppercase">Recent RL Alerts</span>
+                  <button onClick={() => setNotifOpen(false)} className="text-xs text-slate-400 hover:text-slate-600">Close</button>
+                </div>
+                <div className="max-h-64 overflow-y-auto divide-y divide-slate-100">
+                  {alerts.length ? (
+                    alerts.map((a) => (
+                      <button
+                        key={a.id}
+                        onClick={() => { setActiveTab("rl_audit"); setNotifOpen(false); }}
+                        className="w-full text-left px-4 py-2.5 hover:bg-slate-50 transition-colors"
+                      >
+                        <div className="text-xs font-semibold text-rose-600">
+                          Penalty ({a.rating}/5) • {a.intent} {a.cache_evicted ? "• Cache Evicted" : ""}
+                        </div>
+                        <div className="text-xs text-slate-500 truncate">
+                          {a.user_identifier}{a.feedback_text ? ` — "${a.feedback_text}"` : ""}
+                        </div>
+                      </button>
+                    ))
+                  ) : (
+                    <div className="px-4 py-6 text-center text-xs text-slate-400">No recent negative RL alerts.</div>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </header>
 
