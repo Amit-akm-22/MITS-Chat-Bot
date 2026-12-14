@@ -17,7 +17,7 @@ from app.models.schemas import (
     TokenResponse, FAQCreate, FAQUpdate, FAQResponse, AnalyticsOverview,
     GoogleVerifyRequest, GoogleAuthResponse
 )
-from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk, RLEvent
+from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk, RLEvent, CrawlLog
 from app.core.security import create_access_token, authenticate_admin
 from app.config import get_settings
 
@@ -614,6 +614,29 @@ async def get_rl_audit(
 
 
 # ── Document Management ────────────────────────────────────
+
+@router.get("/crawl-logs")
+async def get_crawl_logs(
+    limit: int = 10,
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin),
+):
+    """Return recent web crawl runs (nightly 12 AM & manual)."""
+    res = await db.execute(select(CrawlLog).order_by(desc(CrawlLog.created_at)).limit(limit))
+    return [
+        {
+            "id": r.id,
+            "trigger": r.trigger,
+            "pages_processed": r.pages_processed,
+            "chunks_indexed": r.chunks_indexed,
+            "errors": r.errors,
+            "elapsed_seconds": r.elapsed_seconds,
+            "summary": r.summary,
+            "created_at": r.created_at.isoformat() if r.created_at else None,
+        }
+        for r in res.scalars().all()
+    ]
+
 
 @router.get("/documents")
 async def list_documents(

@@ -303,13 +303,17 @@ export function KnowledgeManager({ token }: { token: string }) {
     );
   }, []);
 
+  const [crawlLogs, setCrawlLogs] = useState<Array<{ id: string; pages_processed: number; chunks_indexed: number; errors: number; elapsed_seconds: number; summary: string; created_at?: string | null }>>([]);
+
   const fetchDocuments = async () => {
     setLoadingDocs(true);
     try {
-      const res = await fetch(getApiUrl("/admin/documents"), {
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const [res, logsRes] = await Promise.all([
+        fetch(getApiUrl("/admin/documents"), { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(getApiUrl("/admin/crawl-logs?limit=5"), { headers: { Authorization: `Bearer ${token}` } }),
+      ]);
       if (res.ok) setDocuments(await res.json());
+      if (logsRes.ok) setCrawlLogs(await logsRes.json());
     } catch (err) {
       console.error(err);
     } finally {
@@ -594,6 +598,32 @@ Here is the raw text to convert:
             {crawlStatus === "crawling" ? (<><Loader2 className="w-5 h-5 animate-spin" /> Crawler Initialized...</>) : crawlStatus === "success" ? (<><CheckCircle2 className="w-5 h-5 text-emerald-400" /> Background Task Started</>) : crawlStatus === "error" ? (<><AlertCircle className="w-5 h-5 text-red-400" /> Trigger Failed</>) : (<><Globe className="w-4 h-4 group-hover/btn:animate-pulse" /> Initialize Web Crawl</>)}
           </button>
         </div>
+      </div>
+
+      {/* Recent Web Crawl Runs */}
+      <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-5 mt-8">
+        <div className="flex items-center justify-between mb-3">
+          <h3 className="text-sm font-bold text-slate-800 uppercase tracking-wider">
+            Recent Web Crawl Runs (Nightly 12:00 AM &amp; Manual)
+          </h3>
+          <span className="text-xs text-slate-400">Auto-deduplicated by content hash</span>
+        </div>
+        {crawlLogs.length ? (
+          <div className="space-y-2">
+            {crawlLogs.map((log) => (
+              <div key={log.id} className="flex items-center justify-between text-xs bg-slate-50 border border-slate-100 rounded-xl px-3.5 py-2">
+                <span className={`font-semibold ${log.chunks_indexed > 0 ? "text-emerald-700" : "text-slate-600"}`}>
+                  {log.summary}
+                </span>
+                <span className="text-slate-400">
+                  {log.elapsed_seconds}s • {log.created_at ? new Date(log.created_at).toLocaleString() : ""}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="text-xs text-slate-400">No crawl runs logged yet. Runs automatically at 12:00 AM or when you click Initialize Web Crawl.</p>
+        )}
       </div>
 
       {/* ── Document Viewer + Unified Search ───────────────────────────── */}

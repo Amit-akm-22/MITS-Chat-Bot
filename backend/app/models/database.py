@@ -312,6 +312,20 @@ class RLEvent(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
 
 
+class CrawlLog(Base):
+    """History of web crawl runs (nightly 12 AM & manual) for admin visibility."""
+    __tablename__ = "crawl_logs"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    trigger: Mapped[str] = mapped_column(String(30), default="manual", nullable=False)
+    pages_processed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    chunks_indexed: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    errors: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    elapsed_seconds: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    summary: Mapped[str] = mapped_column(String(200), default="Completed", nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
 # ── FAQ ──────────────────────────────────────────────────
 
 class FAQEntry(Base):
