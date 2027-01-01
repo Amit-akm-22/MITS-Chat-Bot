@@ -6,7 +6,7 @@ Routes questions through the LangGraph pipeline with structured responses.
 import json
 import uuid
 import logging
-from typing import Optional
+from typing import Any, Optional
 from fastapi import APIRouter, Depends, Request, Response, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
