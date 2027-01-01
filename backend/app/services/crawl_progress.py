@@ -140,13 +140,14 @@ class CrawlProgressTracker:
         if self.status in {"crawling", "cancelling"}:
             est_target = max(1, min(self.max_pages, max(self.scraped_count + self.queue_remaining, 1)))
             ratio = min(1.0, self.scraped_count / est_target) if est_target else 0.0
-            # Crawling occupies 5% -> 65% of overall progress
-            return max(6, min(65, int(5 + ratio * 60)))
+            # Streaming mode crawls and stores in DB concurrently (5% -> 96%)
+            if self.pages_to_ingest == 0 and (self.pages_ingested > 0 or self.duplicates_skipped > 0):
+                return max(6, min(96, int(5 + ratio * 91)))
+            return max(6, min(85, int(5 + ratio * 80)))
         if self.status == "ingesting":
             total = max(1, self.pages_to_ingest or self.scraped_count or 1)
             done = self.pages_ingested + self.duplicates_skipped
             ratio = min(1.0, done / total)
-            # Ingesting occupies 65% -> 98% of overall progress
             return max(66, min(98, int(65 + ratio * 33)))
         return 0
 

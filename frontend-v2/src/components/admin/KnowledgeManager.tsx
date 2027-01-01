@@ -385,7 +385,10 @@ export function KnowledgeManager({ token }: { token: string }) {
       setLiveCrawl(data);
       if (data.is_running) {
         setCrawlStatus("crawling");
-        if (data.pages_ingested > lastIngestedRefreshRef.current && data.pages_ingested % 5 === 0) {
+        if (
+          data.pages_ingested > lastIngestedRefreshRef.current &&
+          (data.pages_ingested === 1 || data.pages_ingested - lastIngestedRefreshRef.current >= 2)
+        ) {
           lastIngestedRefreshRef.current = data.pages_ingested;
           fetchDocuments();
         }

@@ -15,7 +15,7 @@ import hashlib
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 
 import httpx
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -477,6 +477,80 @@ async def seed_golden_knowledge_from_files(
 
 # ── Website Crawl + Ingest ───────────────────────────────
 
+async def _ingest_crawled_page(db: AsyncSession, page: Dict) -> Dict[str, Any]:
+    """Classify, chunk, deduplicate, store, and immediately commit a single crawled page."""
+    classification = classify_page(url=page["url"], text=page["text"])
+
+    full_text = ""
+    if page.get("title"):
+        full_text += f"{page['title']}\n\n"
+    full_text += page["text"]
+
+    chunks = semantic_chunk(full_text)
+    if not chunks:
+        return {"status": "skipped_empty", "chunks": 0}
+
+    content_hash = hashlib.md5(full_text[:500].encode()).hexdigest()
+    existing = await db.execute(
+        select(func.count(Document.id)).where(
+            Document.metadata_json.op("->>")(text("'content_hash'")) == content_hash
+        )
+    )
+    if (existing.scalar() or 0) > 0:
+        logger.debug(f"Skipping duplicate page: {page.get('url', '?')}")
+        return {"status": "duplicate", "chunks": 0}
+
+    try:
+        embeddings = await generate_embeddings_batch(chunks)
+    except Exception:
+        embeddings = None
+
+    doc_id = str(uuid.uuid4())
+    page_title = page.get("title") or page["url"]
+
+    doc = Document(
+        id=doc_id,
+        filename=page_title[:500],
+        file_type="html",
+        file_size=len(page["text"]),
+        chunk_count=len(chunks),
+        category=classification["category"],
+        source_url=page["url"],
+        status="indexed",
+        metadata_json={
+            "trust_score": classification["trust_score"],
+            "department": classification["department"],
+            "source_type": "web_crawl",
+            "page_type": classification["source_type"],
+            "content_hash": content_hash,
+        },
+    )
+    db.add(doc)
+
+    store = get_pgvector_store()
+    metadata = [
+        {
+            "document_id": doc_id,
+            "filename": page_title[:500],
+            "chunk_index": i,
+            "category": classification["category"],
+            "source_url": page["url"],
+            "trust_score": classification.get("trust_score", 0.5),
+            "source_type": "web_crawl",
+        }
+        for i in range(len(chunks))
+    ]
+
+    count = await store.add_chunks(db, chunks, embeddings, metadata)
+    await db.commit()
+    return {
+        "status": "indexed",
+        "doc_id": doc_id,
+        "title": page_title,
+        "chunks": count,
+    }
+
+
 async def crawl_and_ingest(
     db: AsyncSession,
     base_url: str = None,
@@ -485,13 +559,19 @@ async def crawl_and_ingest(
     track_progress: bool = False,
 ) -> Dict:
     """
-    Full pipeline: Crawl MITS website → Extract → Classify → Chunk → Embed → Store
+    Full pipeline: Crawl MITS website → Extract → Classify → Chunk → Embed → Store in real time per page.
 
     Returns stats about the crawl.
     """
     from app.services.crawl_progress import crawl_tracker
 
     start = time.time()
+    total_chunks = 0
+    pages_processed = 0
+    duplicates_skipped = 0
+    ingest_errors = 0
+    ingested_doc_ids: List[str] = []
+    crawler_ref: List[SmartCrawler] = []
 
     def _on_crawler_progress(update: Dict) -> None:
         if not track_progress:
@@ -503,14 +583,55 @@ async def crawl_and_ingest(
             update["status"] = "cancelling"
         crawl_tracker.update(**update)
 
-    # Step 1: Crawl
+    async def _on_scraped_page(page: Dict) -> None:
+        nonlocal total_chunks, pages_processed, duplicates_skipped, ingest_errors
+        try:
+            res = await _ingest_crawled_page(db, page)
+            status = res["status"]
+            if status == "indexed":
+                count = res["chunks"]
+                total_chunks += count
+                pages_processed += 1
+                ingested_doc_ids.append(res["doc_id"])
+                if track_progress:
+                    crawl_tracker.update(
+                        pages_ingested=pages_processed,
+                        chunks_indexed=total_chunks,
+                    )
+                    crawl_tracker.add_event(
+                        "success",
+                        f"Saved to DB '{res['title'][:50]}' (+{count} chunks, total {total_chunks})",
+                    )
+                logger.info(
+                    f"Real-time stored page {pages_processed}: '{res['title'][:60]}' "
+                    f"({count} chunks, total={total_chunks})"
+                )
+            elif status == "duplicate":
+                duplicates_skipped += 1
+                if track_progress:
+                    crawl_tracker.update(duplicates_skipped=duplicates_skipped)
+        except Exception as e:
+            ingest_errors += 1
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            if track_progress:
+                err_base = len(crawler_ref[0].errors) if crawler_ref else 0
+                crawl_tracker.update(errors_count=err_base + ingest_errors)
+                crawl_tracker.add_event("warn", f"Failed saving {page.get('url', '?')}: {e}")
+            logger.error(f"Error ingesting page {page.get('url', '?')}: {e}")
+
+    # Step 1: Crawl + stream every valid page immediately into PostgreSQL
     crawler = SmartCrawler(
         base_url=base_url,
         max_pages=max_pages,
         seed_urls=seed_urls,
         on_progress=_on_crawler_progress if track_progress else None,
         should_cancel=(lambda: crawl_tracker.cancel_requested) if track_progress else None,
+        on_page=_on_scraped_page,
     )
+    crawler_ref.append(crawler)
     pages = await crawler.crawl()
 
     if not pages:
@@ -528,141 +649,7 @@ async def crawl_and_ingest(
             )
         return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
 
-    total_chunks = 0
-    pages_processed = 0
-    duplicates_skipped = 0
-    ingest_errors = 0
-    ingested_doc_ids: List[str] = []
-
-    if track_progress:
-        crawl_tracker.update(
-            status="cancelling" if crawl_tracker.cancel_requested else "ingesting",
-            phase=f"Indexing {len(pages)} crawled page(s) into PostgreSQL...",
-            pages_to_ingest=len(pages),
-            queue_remaining=0,
-        )
-        crawl_tracker.add_event("info", f"Crawl phase complete ({len(pages)} pages). Indexing into PostgreSQL...")
-
-    for idx, page in enumerate(pages, start=1):
-        if track_progress and crawl_tracker.cancel_requested:
-            crawl_tracker.add_event("warn", f"Stopped indexing cleanly after {pages_processed} page(s)")
-            break
-
-        try:
-            if track_progress:
-                crawl_tracker.update(
-                    phase=f"Indexing page {idx}/{len(pages)}: {(page.get('title') or page['url'])[:60]}",
-                    current_url=page["url"],
-                )
-
-            # Step 2: Classify
-            classification = classify_page(url=page["url"], text=page["text"])
-
-            # Step 3: Chunk
-            full_text = ""
-            if page.get("title"):
-                full_text += f"{page['title']}\n\n"
-            full_text += page["text"]
-
-            chunks = semantic_chunk(full_text)
-            if not chunks:
-                continue
-
-            # Step 4: Deduplicate — skip page if content hash already in DB
-            content_hash = hashlib.md5(full_text[:500].encode()).hexdigest()
-            existing = await db.execute(
-                select(func.count(Document.id)).where(
-                    Document.metadata_json.op("->>")(text("'content_hash'")) == content_hash
-                )
-            )
-            if (existing.scalar() or 0) > 0:
-                duplicates_skipped += 1
-                if track_progress:
-                    crawl_tracker.update(duplicates_skipped=duplicates_skipped)
-                logger.debug(f"Skipping duplicate page: {page.get('url', '?')}")
-                continue
-
-            # Step 5: Embed (gracefully continue without vectors if Ollama is unavailable on cloud)
-            try:
-                embeddings = await generate_embeddings_batch(chunks)
-            except Exception:
-                embeddings = None
-
-            # Step 6: Store
-            doc_id = str(uuid.uuid4())
-            page_title = page.get("title") or page["url"]
-
-            # Create document record
-            doc = Document(
-                id=doc_id,
-                filename=page_title[:500],
-                file_type="html",
-                file_size=len(page["text"]),
-                chunk_count=len(chunks),
-                category=classification["category"],
-                source_url=page["url"],
-                status="indexed",
-                metadata_json={
-                    "trust_score": classification["trust_score"],
-                    "department": classification["department"],
-                    "source_type": "web_crawl",
-                    "page_type": classification["source_type"],
-                    "content_hash": content_hash,
-                },
-            )
-            db.add(doc)
-
-            store = get_pgvector_store()
-            metadata = [
-                {
-                    "document_id": doc_id,
-                    "filename": page_title[:500],
-                    "chunk_index": i,
-                    "category": classification["category"],
-                    "source_url": page["url"],
-                    "trust_score": classification.get("trust_score", 0.5),
-                    "source_type": "web_crawl",
-                }
-                for i in range(len(chunks))
-            ]
-
-            count = await store.add_chunks(db, chunks, embeddings, metadata)
-            total_chunks += count
-            pages_processed += 1
-            ingested_doc_ids.append(doc_id)
-
-            # ── Commit per-page so data is visible immediately ──
-            await db.commit()
-            if track_progress:
-                crawl_tracker.update(
-                    pages_ingested=pages_processed,
-                    chunks_indexed=total_chunks,
-                )
-                crawl_tracker.add_event(
-                    "success",
-                    f"Indexed '{page_title[:55]}' (+{count} chunks, total {total_chunks})",
-                )
-            logger.info(
-                f"Stored page {pages_processed}: '{page_title[:60]}' "
-                f"({count} chunks, total={total_chunks})"
-            )
-
-        except Exception as e:
-            ingest_errors += 1
-            try:
-                await db.rollback()
-            except Exception:
-                pass
-            if track_progress:
-                crawl_tracker.update(errors_count=len(crawler.errors) + ingest_errors)
-                crawl_tracker.add_event("warn", f"Failed indexing {page.get('url', '?')}: {e}")
-            logger.error(f"Error ingesting page {page.get('url', '?')}: {e}")
-
-    # Final commit (no-op if all per-page commits succeeded, but safe to call)
-    await db.commit()
-
-    # Queue graph extraction per ingested page (after commit so chunks are visible
-    # to the background worker). Non-blocking — the crawl response returns immediately.
+    # Queue graph extraction per ingested page after crawl commits complete
     for doc_id in ingested_doc_ids:
         enqueue_graph_extraction(doc_id)
 

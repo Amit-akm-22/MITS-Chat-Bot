@@ -24,7 +24,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional, Set
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse, urlunparse, urldefrag, parse_qs, urlencode
 
 import httpx
@@ -248,6 +248,7 @@ class SmartCrawler:
         seed_urls: List[str] = None,
         on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
         should_cancel: Optional[Callable[[], bool]] = None,
+        on_page: Optional[Callable[[Dict[str, Any]], Awaitable[None]]] = None,
     ):
         self.base_url      = _normalize_url((base_url or settings.SCRAPER_BASE_URL).rstrip("/"))
         self.max_pages     = max_pages or settings.SCRAPER_MAX_PAGES
@@ -255,6 +256,7 @@ class SmartCrawler:
         self.seed_urls     = [_normalize_url(u) for u in (seed_urls or [])]
         self.on_progress   = on_progress
         self.should_cancel = should_cancel
+        self.on_page       = on_page
 
         # State reset on each crawl() call
         self.visited:       Set[str]   = set()
@@ -268,6 +270,13 @@ class SmartCrawler:
                 self.on_progress(payload)
             except Exception as e:
                 logger.debug(f"Crawl progress callback ignored error: {e}")
+
+    async def _emit_page(self, page_data: Dict[str, Any]) -> None:
+        if self.on_page is not None:
+            try:
+                await self.on_page(page_data)
+            except Exception as e:
+                logger.warning(f"Real-time page handler failed for {page_data.get('url', '?')}: {e}")
 
     def _is_cancelled(self) -> bool:
         return bool(self.should_cancel is not None and self.should_cancel())
@@ -482,6 +491,7 @@ class SmartCrawler:
                         "pdfs_discovered": len(self.pdf_urls),
                         "event": ("info", f"Scraped [{len(self.scraped_pages)}/{self.max_pages}] {page_data['title'][:70]}"),
                     })
+                    await self._emit_page(page_data)
 
                     # Polite delay
                     await asyncio.sleep(settings.SCRAPER_DELAY)
@@ -592,14 +602,16 @@ class SmartCrawler:
                     soup = BeautifulSoup(html, "lxml")
                     title = (soup.title.string.strip() if soup.title and soup.title.string else "") or norm_url
                     text = trafilatura.extract(html, include_tables=True, include_links=False) or ""
+                    page_data = None
                     if len(text.strip()) >= MIN_TEXT_LENGTH:
-                        self.scraped_pages.append({
+                        page_data = {
                             "url": norm_url,
                             "title": title[:300],
                             "text": text.strip(),
                             "content_hash": hashlib.md5(text.strip().encode("utf-8")).hexdigest(),
                             "crawled_at": datetime.now(timezone.utc).isoformat(),
-                        })
+                        }
+                        self.scraped_pages.append(page_data)
 
                     for a in soup.find_all("a", href=True):
                         nxt = _normalize_url(urljoin(norm_url, a["href"]))
@@ -610,7 +622,7 @@ class SmartCrawler:
                             elif len(queue) < MAX_QUEUE_SIZE:
                                 queue.append(nxt)
 
-                    if len(text.strip()) >= MIN_TEXT_LENGTH:
+                    if page_data is not None:
                         self._emit_progress({
                             "visited_count": len(self.visited),
                             "scraped_count": len(self.scraped_pages),
@@ -619,6 +631,7 @@ class SmartCrawler:
                             "pdfs_discovered": len(self.pdf_urls),
                             "event": ("info", f"Scraped [{len(self.scraped_pages)}/{self.max_pages}] {title[:70]}"),
                         })
+                        await self._emit_page(page_data)
                 except Exception as e:
                     err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
                     self.errors.append({"url": norm_url, "error": f"httpx: {err_msg}"})
