@@ -17,5 +17,6 @@ htmlcov
 .git
 .gitignore
 .dockerignore
-data/
+data/*
+!data/seed/
 *.log

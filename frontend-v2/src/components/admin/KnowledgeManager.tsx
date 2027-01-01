@@ -296,7 +296,7 @@ export function KnowledgeManager({ token }: { token: string }) {
   const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "success" | "error">("idle");
   const [crawlStatus, setCrawlStatus] = useState<"idle" | "crawling" | "success" | "error">("idle");
   const [crawlUrl, setCrawlUrl] = useState("https://web.mitsgwalior.in/");
-  const [crawlMaxPages, setCrawlMaxPages] = useState<number>(150);
+  const [crawlMaxPages, setCrawlMaxPages] = useState<number>(300);
   const [liveCrawl, setLiveCrawl] = useState<LiveCrawlState | null>(null);
   const [isStoppingCrawl, setIsStoppingCrawl] = useState(false);
   const lastIngestedRefreshRef = useRef<number>(0);

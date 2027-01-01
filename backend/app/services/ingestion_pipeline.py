@@ -112,17 +112,133 @@ async def ingest_document(
 
 # ── Local Directory Sweep (data/documents/) ──────────────
 
+def _infer_folder_category(path_obj: Path, base_dir: Path, text: str) -> str:
+    """Map folder structure (e.g. Admission, Training_and_Placement) + text to canonical RAG category."""
+    try:
+        rel_parts = [p.lower() for p in path_obj.relative_to(base_dir).parts[:-1]]
+    except Exception:
+        rel_parts = [p.lower() for p in path_obj.parts[:-1]]
+    joined = "/".join(rel_parts)
+    fname_lower = path_obj.name.lower()
+
+    if "placement" in joined or "training" in joined:
+        return "placement"
+    if "admission" in joined:
+        return "admissions"
+    if "hostel" in joined or "hostel" in fname_lower:
+        return "hostel"
+    if "faculty" in joined or "faculties" in fname_lower:
+        return "faculty"
+    if "r&d" in joined or "research" in joined:
+        return "research"
+    if "administration" in joined:
+        return "administration"
+    if "student_life" in joined:
+        return "student_life"
+    if "academic" in joined or "courses" in joined or "school" in joined or "centre" in joined:
+        return "academics"
+    if "about" in joined:
+        return "general"
+    return classify_page(url=str(path_obj), text=text, filename=path_obj.name)["category"]
+
+
+def _extract_official_portal_url(text: str, fallback_url: str) -> str:
+    """Extract first official mitsgwalior.in URL declared inside a curated corpus file."""
+    import re
+    m = re.search(r"https?://(?:web\.|www\.)?mitsgwalior\.in[^\s\)\"'>]*", text or "")
+    if m:
+        return m.group(0).rstrip(".,;:")
+    return fallback_url
+
+
+async def _load_bundled_corpus_pages(max_items: Optional[int] = None) -> List[Dict]:
+    """Load curated repo corpus (dept_faculties_labs.md, 207 categorized docs, web snapshot)."""
+    import json
+
+    corpus_root = Path(__file__).resolve().parent.parent / "bundled_corpus"
+    pages: List[Dict] = []
+    seen_urls: set = set()
+
+    snapshot_file = corpus_root / "web_crawl_snapshot.json"
+    if snapshot_file.exists():
+        try:
+            snap = json.loads(snapshot_file.read_text(encoding="utf-8", errors="ignore"))
+            if isinstance(snap, list):
+                for item in snap:
+                    url = (item.get("url") or "").strip()
+                    txt = (item.get("text") or "").strip()
+                    if url and len(txt) >= 80 and url not in seen_urls:
+                        seen_urls.add(url)
+                        pages.append({
+                            "url": url,
+                            "title": (item.get("title") or url)[:300],
+                            "text": txt,
+                            "source_type": "web_crawl",
+                        })
+        except Exception as e:
+            logger.warning(f"Failed reading bundled web_crawl_snapshot.json: {e}")
+
+    fac_file = corpus_root / "dept_faculties_labs.md"
+    if fac_file.exists():
+        try:
+            txt = fac_file.read_text(encoding="utf-8", errors="ignore").strip()
+            if len(txt) >= 80:
+                pages.append({
+                    "url": "https://web.mitsgwalior.in/departments/faculties-labs",
+                    "title": "MITS Department Faculties & Laboratories",
+                    "text": txt,
+                    "category_override": "faculty",
+                    "trust_override": 0.95,
+                    "source_type": "golden_knowledge",
+                })
+        except Exception as e:
+            logger.warning(f"Failed reading bundled dept_faculties_labs.md: {e}")
+
+    docs_dir = corpus_root / "documents"
+    if docs_dir.exists():
+        for file_path in sorted(docs_dir.rglob("*")):
+            if max_items and len(pages) >= max_items:
+                break
+            if not file_path.is_file() or file_path.suffix.lower() not in {".txt", ".md"}:
+                continue
+            try:
+                txt = file_path.read_text(encoding="utf-8", errors="ignore").strip()
+                if len(txt) < 50:
+                    continue
+                rel_posix = file_path.relative_to(docs_dir).as_posix()
+                cat = _infer_folder_category(file_path, docs_dir, txt)
+                portal_url = _extract_official_portal_url(txt, f"bundled://documents/{rel_posix}")
+                # Ensure unique per-file source URL while preserving link display in title
+                unique_url = f"{portal_url}#{rel_posix}" if portal_url.startswith("http") else portal_url
+                first_line = next((ln.strip() for ln in txt.splitlines() if ln.strip()), file_path.stem)
+                display_title = f"{first_line[:120]} ({rel_posix})" if len(first_line) < 90 else f"{file_path.stem} ({rel_posix})"
+                pages.append({
+                    "url": unique_url,
+                    "title": display_title[:300],
+                    "text": txt,
+                    "category_override": cat,
+                    "trust_override": 0.92,
+                    "source_type": "web_crawl",
+                })
+            except Exception as e:
+                logger.warning(f"Skipped bundled doc {file_path}: {e}")
+
+    if max_items:
+        return pages[:max_items]
+    return pages
+
+
 async def ingest_local_documents(
     db: AsyncSession,
     directory: Optional[str] = None,
     category: Optional[str] = None,
 ) -> Dict:
     """
-    Ingest every supported file sitting in a local directory (default: UPLOAD_DIR).
+    Recursively ingest every supported file sitting in a local directory (default: UPLOAD_DIR).
 
-    Closes the gap where files dropped into data/documents/ were never ingested
-    unless POSTed through the upload API. Idempotent: files whose content hash
-    already exists in `documents.metadata_json->>'content_hash'` are skipped.
+    Maps subfolder names (e.g. Admission, Training_and_Placement, Academic) cleanly to categories.
+    Idempotent: files whose content hash already exists in `documents.metadata_json->>'content_hash'`
+    are skipped.
 
     Returns: {files_ingested, files_skipped, chunks_indexed}
     """
@@ -134,7 +250,7 @@ async def ingest_local_documents(
 
     ingested = skipped = total_chunks = 0
 
-    for file_path in sorted(dir_path.iterdir()):
+    for file_path in sorted(dir_path.rglob("*")):
         if not file_path.is_file():
             continue
         if file_path.suffix.lower() not in settings.ALLOWED_EXTENSIONS:
@@ -142,6 +258,9 @@ async def ingest_local_documents(
 
         content = file_path.read_bytes()
         content_hash = hashlib.md5(content).hexdigest()
+        resolved_category = category or _infer_folder_category(
+            file_path, dir_path, content.decode("utf-8", errors="ignore")[:600]
+        )
 
         # Dedup by content hash
         existing = await db.execute(
@@ -160,7 +279,7 @@ async def ingest_local_documents(
             filename=file_path.name,
             file_type=file_path.suffix[1:].lower(),
             file_size=len(content),
-            category=category,
+            category=resolved_category,
             source_url=str(file_path),
             status="processing",
             metadata_json={"content_hash": content_hash, "source_type": "uploaded"},
@@ -170,7 +289,7 @@ async def ingest_local_documents(
 
         try:
             count = await ingest_document(
-                db, str(file_path), document_id, file_path.name, category=category,
+                db, str(file_path), document_id, file_path.name, category=resolved_category,
             )
         except Exception as e:
             logger.error(f"Failed to ingest local file {file_path.name}: {e}")
@@ -480,6 +599,9 @@ async def seed_golden_knowledge_from_files(
 async def _ingest_crawled_page(db: AsyncSession, page: Dict) -> Dict[str, Any]:
     """Classify, chunk, deduplicate, store, and immediately commit a single crawled page."""
     classification = classify_page(url=page["url"], text=page["text"])
+    resolved_category = page.get("category_override") or classification["category"]
+    resolved_trust = float(page.get("trust_override") or classification["trust_score"])
+    resolved_source_type = page.get("source_type") or "web_crawl"
 
     full_text = ""
     if page.get("title"):
@@ -511,16 +633,16 @@ async def _ingest_crawled_page(db: AsyncSession, page: Dict) -> Dict[str, Any]:
     doc = Document(
         id=doc_id,
         filename=page_title[:500],
-        file_type="html",
+        file_type="md" if str(page.get("url", "")).endswith(".md") else "html",
         file_size=len(page["text"]),
         chunk_count=len(chunks),
-        category=classification["category"],
+        category=resolved_category,
         source_url=page["url"],
         status="indexed",
         metadata_json={
-            "trust_score": classification["trust_score"],
+            "trust_score": resolved_trust,
             "department": classification["department"],
-            "source_type": "web_crawl",
+            "source_type": resolved_source_type,
             "page_type": classification["source_type"],
             "content_hash": content_hash,
         },
@@ -533,10 +655,10 @@ async def _ingest_crawled_page(db: AsyncSession, page: Dict) -> Dict[str, Any]:
             "document_id": doc_id,
             "filename": page_title[:500],
             "chunk_index": i,
-            "category": classification["category"],
+            "category": resolved_category,
             "source_url": page["url"],
-            "trust_score": classification.get("trust_score", 0.5),
-            "source_type": "web_crawl",
+            "trust_score": resolved_trust,
+            "source_type": resolved_source_type,
         }
         for i in range(len(chunks))
     ]
@@ -635,19 +757,52 @@ async def crawl_and_ingest(
     pages = await crawler.crawl()
 
     if not pages:
-        if track_progress:
-            last_err = crawler.errors[-1]["error"] if crawler.errors else None
-            phase_msg = (
-                f"No readable pages returned ({last_err})"
-                if last_err
-                else "No new readable HTML pages returned."
-            )
-            crawl_tracker.finish(
-                status="cancelled" if crawl_tracker.cancel_requested else ("failed" if last_err else "completed"),
-                phase=None if crawl_tracker.cancel_requested else phase_msg,
-                error_message=last_err,
-            )
-        return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
+        network_blocked = any(
+            "Timeout" in (err.get("error") or "") or "ConnectError" in (err.get("error") or "")
+            for err in (crawler.errors or [])
+        )
+        if network_blocked and not (track_progress and crawl_tracker.cancel_requested):
+            bundled_pages = await _load_bundled_corpus_pages(max_items=max_pages)
+            if bundled_pages:
+                if track_progress:
+                    crawl_tracker.update(
+                        status="ingesting",
+                        phase="Campus server unreachable from cloud IP — streaming bundled MITS corpus into PostgreSQL...",
+                        pages_to_ingest=len(bundled_pages),
+                        queue_remaining=0,
+                        discovered_total=len(bundled_pages),
+                    )
+                    crawl_tracker.add_event(
+                        "warn",
+                        f"Live site timed out from cloud IP — loading {len(bundled_pages)} bundled MITS documents into PostgreSQL...",
+                    )
+                for idx, bpage in enumerate(bundled_pages, start=1):
+                    if track_progress and crawl_tracker.cancel_requested:
+                        break
+                    if track_progress:
+                        crawl_tracker.update(
+                            scraped_count=idx,
+                            visited_count=idx,
+                            phase=f"Saving bundled corpus ({idx}/{len(bundled_pages)}): {bpage['title'][:50]}",
+                            current_url=bpage["url"],
+                        )
+                    await _on_scraped_page(bpage)
+                pages = bundled_pages
+
+        if not pages:
+            if track_progress:
+                last_err = crawler.errors[-1]["error"] if crawler.errors else None
+                phase_msg = (
+                    f"No readable pages returned ({last_err})"
+                    if last_err
+                    else "No new readable HTML pages returned."
+                )
+                crawl_tracker.finish(
+                    status="cancelled" if crawl_tracker.cancel_requested else ("failed" if last_err else "completed"),
+                    phase=None if crawl_tracker.cancel_requested else phase_msg,
+                    error_message=last_err,
+                )
+            return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
 
     # Queue graph extraction per ingested page after crawl commits complete
     for doc_id in ingested_doc_ids:

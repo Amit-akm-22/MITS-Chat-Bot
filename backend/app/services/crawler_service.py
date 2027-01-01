@@ -528,7 +528,7 @@ class SmartCrawler:
             "discovered_total": len(self.visited) + len(queue),
         })
 
-        http_timeout = httpx.Timeout(float(REQUEST_TIMEOUT), connect=8.0, read=15.0)
+        http_timeout = httpx.Timeout(float(REQUEST_TIMEOUT), connect=5.0, read=12.0)
         http_headers = {
             "User-Agent": _BROWSER_UA,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
