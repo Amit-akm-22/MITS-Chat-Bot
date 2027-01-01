@@ -18,6 +18,7 @@ from sqlalchemy import select, desc, func
 from app.models.database import get_db, RagasEvalRun, RagasEvalItem
 from app.api.admin import get_current_admin
 from app.config import get_settings
+from app.services.fallback_store import is_db_connection_error
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -66,15 +67,30 @@ async def list_evaluation_runs(
             query = query.where(RagasEvalRun.passed_quality_gate == False)
 
     # Count total
-    count_query = select(func.count(RagasEvalRun.id))
-    total_count_res = await db.execute(count_query)
-    total_runs = total_count_res.scalar() or 0
+    try:
+        count_query = select(func.count(RagasEvalRun.id))
+        total_count_res = await db.execute(count_query)
+        total_runs = total_count_res.scalar() or 0
 
-    # Paginate
-    offset = (page - 1) * page_size
-    query = query.offset(offset).limit(page_size)
-    result = await db.execute(query)
-    runs = result.scalars().all()
+        # Paginate
+        offset = (page - 1) * page_size
+        query = query.offset(offset).limit(page_size)
+        result = await db.execute(query)
+        runs = result.scalars().all()
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return {
+            "runs": [],
+            "total": 0,
+            "page": page,
+            "page_size": page_size,
+            "total_pages": 1,
+        }
 
     runs_data = []
     for r in runs:
@@ -231,8 +247,17 @@ async def get_metric_trends(
         .order_by(RagasEvalRun.created_at.asc())
         .limit(limit)
     )
-    result = await db.execute(stmt)
-    runs = result.scalars().all()
+    try:
+        result = await db.execute(stmt)
+        runs = result.scalars().all()
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return {"trends": []}
 
     trends = [
         {

@@ -20,6 +20,14 @@ from app.models.schemas import (
 from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk, RLEvent, CrawlLog
 from app.core.security import create_access_token, authenticate_admin
 from app.config import get_settings
+from app.services.fallback_store import (
+    get_fallback_analytics,
+    get_seed_document_chunks,
+    get_seed_documents,
+    get_seed_faqs,
+    is_db_connection_error,
+    search_seed_documents_grouped,
+)
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
@@ -253,82 +261,21 @@ async def google_oauth_callback(code: Optional[str] = None, error: Optional[str]
 
 # ── Analytics ────────────────────────────────────────────
 
-@router.get("/analytics", response_model=AnalyticsOverview)
-async def get_analytics(
-    db: AsyncSession = Depends(get_db),
-    admin: str = Depends(get_current_admin)
-):
-    """Fetch high-level usage analytics."""
-    # Total chats
-    total_chats_res = await db.execute(select(func.count(ChatHistory.id)))
-    total_chats = total_chats_res.scalar() or 0
-
-    # Total documents
-    total_docs_res = await db.execute(select(func.count(Document.id)))
-    total_docs = total_docs_res.scalar() or 0
-
-    # Average response time
-    avg_time_res = await db.execute(select(func.avg(ChatHistory.response_time_ms)))
-    avg_response_time_ms = float(avg_time_res.scalar() or 0.0)
-
-    # Top categories/intents
-    top_intents_res = await db.execute(
-        select(ChatHistory.intent, func.count(ChatHistory.id).label("count"))
-        .group_by(ChatHistory.intent)
-        .order_by(desc("count"))
-        .limit(5)
-    )
-    top_categories = [{"name": row[0] or "general", "count": row[1]} for row in top_intents_res.all()]
-
-    # Helpful percentage
-    helpful_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.was_helpful == True))
-    helpful_count = helpful_res.scalar() or 0
-
-    rated_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.was_helpful.isnot(None)))
-    rated_count = rated_res.scalar() or 0
-
-    helpful_percentage = (helpful_count / rated_count * 100) if rated_count > 0 else 0.0
-
-    # Average confidence
-    avg_conf_res = await db.execute(select(func.avg(ChatHistory.confidence)))
-    avg_confidence = float(avg_conf_res.scalar() or 0.0)
-
-    # Hallucination Rate (confidence < 0.3)
-    low_conf_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.confidence < 0.3))
-    low_conf_count = low_conf_res.scalar() or 0
-    hallucination_rate = (low_conf_count / total_chats * 100) if total_chats > 0 else 0.0
-
-    # Recent chats (last 10)
-    recent_res = await db.execute(
-        select(ChatHistory)
-        .order_by(desc(ChatHistory.created_at))
-        .limit(10)
-    )
-    recent_chats = [
-        {
-            "id": c.id,
-            "question": c.question,
-            "answer": c.answer[:200] + "..." if len(c.answer) > 200 else c.answer,
-            "intent": c.intent or "general",
-            "confidence": float(c.confidence or 0.0),
-            "response_time_ms": int(c.response_time_ms or 0),
-            "was_helpful": c.was_helpful,
-            "created_at": c.created_at
-        } for c in recent_res.scalars().all()
-    ]
-
-    # ── Live System Health Checks ────────────────────────────
+async def _collect_admin_system_health(db: Optional[AsyncSession], db_error: Optional[Exception] = None) -> dict:
+    """Collect DB, Redis, and LLM status cleanly for the Admin Overview panel."""
     system_health = {"database": "unknown", "redis": "unknown", "ollama": "unknown"}
 
-    # 1. PostgreSQL check (reuse the existing DB session)
-    try:
-        await db.execute(text("SELECT 1"))
-        system_health["database"] = "ok"
-    except Exception as e:
-        system_health["database"] = f"error: {str(e)[:80]}"
-        logger.warning(f"Admin health-check: DB error: {e}")
+    if db_error is not None or db is None:
+        msg = str(db_error or "unreachable")[:80]
+        system_health["database"] = f"error: {msg} (fallback active)"
+    else:
+        try:
+            await db.execute(text("SELECT 1"))
+            system_health["database"] = "ok"
+        except Exception as e:
+            system_health["database"] = f"error: {str(e)[:80]}"
+            logger.warning(f"Admin health-check: DB error: {e}")
 
-    # 2. Redis check
     try:
         import redis.asyncio as aioredis
         r = aioredis.from_url(settings.REDIS_URL, socket_connect_timeout=2)
@@ -336,14 +283,9 @@ async def get_analytics(
         await r.aclose()
         system_health["redis"] = "ok"
     except Exception as e:
-        system_health["redis"] = f"unreachable"
+        system_health["redis"] = "unreachable"
         logger.warning(f"Admin health-check: Redis error: {e}")
 
-    # 3. LLM (Groq) & Ollama check
-    # [OLLAMA — DISABLED FOR LLM GENERATION]
-    # Originally checked: GET {settings.OLLAMA_BASE_URL}/api/tags for {settings.OLLAMA_MODEL}
-    # Primary generation is now handled by Groq Cloud API.
-    # To revert to Ollama: restore the Ollama tags check.
     try:
         from app.services.llm_service import check_ollama_health
         groq_ok = await check_ollama_health()
@@ -352,33 +294,116 @@ async def get_analytics(
         system_health["ollama"] = f"groq error: {e}"
         logger.warning(f"Admin health-check: Groq error: {e}")
 
-    # Daily chat counts (last 7 days)
-    daily_counts_res = await db.execute(
-        text("""
-            SELECT DATE(created_at) as day, COUNT(*) as count
-            FROM chat_history
-            WHERE created_at >= NOW() - INTERVAL '7 days'
-            GROUP BY DATE(created_at)
-            ORDER BY day ASC
-        """)
-    )
-    daily_chat_counts = [
-        {"date": str(row[0]), "count": row[1]}
-        for row in daily_counts_res.fetchall()
-    ]
+    return system_health
 
-    return AnalyticsOverview(
-        total_chats=total_chats,
-        total_documents=total_docs,
-        avg_response_time_ms=avg_response_time_ms,
-        top_categories=top_categories,
-        daily_chat_counts=daily_chat_counts,
-        helpful_percentage=helpful_percentage,
-        avg_confidence=avg_confidence,
-        hallucination_rate=hallucination_rate,
-        recent_chats=recent_chats,
-        system_health=system_health
-    )
+
+@router.get("/analytics", response_model=AnalyticsOverview)
+async def get_analytics(
+    db: AsyncSession = Depends(get_db),
+    admin: str = Depends(get_current_admin)
+):
+    """Fetch high-level usage analytics."""
+    try:
+        total_chats_res = await db.execute(select(func.count(ChatHistory.id)))
+        total_chats = total_chats_res.scalar() or 0
+
+        total_docs_res = await db.execute(select(func.count(Document.id)))
+        total_docs = total_docs_res.scalar() or 0
+
+        avg_time_res = await db.execute(select(func.avg(ChatHistory.response_time_ms)))
+        avg_response_time_ms = float(avg_time_res.scalar() or 0.0)
+
+        top_intents_res = await db.execute(
+            select(ChatHistory.intent, func.count(ChatHistory.id).label("count"))
+            .group_by(ChatHistory.intent)
+            .order_by(desc("count"))
+            .limit(5)
+        )
+        top_categories = [{"name": row[0] or "general", "count": row[1]} for row in top_intents_res.all()]
+
+        helpful_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.was_helpful == True))
+        helpful_count = helpful_res.scalar() or 0
+
+        rated_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.was_helpful.isnot(None)))
+        rated_count = rated_res.scalar() or 0
+
+        helpful_percentage = (helpful_count / rated_count * 100) if rated_count > 0 else 0.0
+
+        avg_conf_res = await db.execute(select(func.avg(ChatHistory.confidence)))
+        avg_confidence = float(avg_conf_res.scalar() or 0.0)
+
+        low_conf_res = await db.execute(select(func.count(ChatHistory.id)).where(ChatHistory.confidence < 0.3))
+        low_conf_count = low_conf_res.scalar() or 0
+        hallucination_rate = (low_conf_count / total_chats * 100) if total_chats > 0 else 0.0
+
+        recent_res = await db.execute(
+            select(ChatHistory)
+            .order_by(desc(ChatHistory.created_at))
+            .limit(10)
+        )
+        recent_chats = [
+            {
+                "id": c.id,
+                "question": c.question,
+                "answer": c.answer[:200] + "..." if len(c.answer) > 200 else c.answer,
+                "intent": c.intent or "general",
+                "confidence": float(c.confidence or 0.0),
+                "response_time_ms": int(c.response_time_ms or 0),
+                "was_helpful": c.was_helpful,
+                "created_at": c.created_at
+            } for c in recent_res.scalars().all()
+        ]
+
+        system_health = await _collect_admin_system_health(db)
+
+        daily_counts_res = await db.execute(
+            text("""
+                SELECT DATE(created_at) as day, COUNT(*) as count
+                FROM chat_history
+                WHERE created_at >= NOW() - INTERVAL '7 days'
+                GROUP BY DATE(created_at)
+                ORDER BY day ASC
+            """)
+        )
+        daily_chat_counts = [
+            {"date": str(row[0]), "count": row[1]}
+            for row in daily_counts_res.fetchall()
+        ]
+
+        return AnalyticsOverview(
+            total_chats=total_chats,
+            total_documents=total_docs,
+            avg_response_time_ms=avg_response_time_ms,
+            top_categories=top_categories,
+            daily_chat_counts=daily_chat_counts,
+            helpful_percentage=helpful_percentage,
+            avg_confidence=avg_confidence,
+            hallucination_rate=hallucination_rate,
+            recent_chats=recent_chats,
+            system_health=system_health
+        )
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"PostgreSQL unavailable on GET /api/admin/analytics ({e}); serving fallback stats")
+        fb = get_fallback_analytics()
+        system_health = await _collect_admin_system_health(None, db_error=e)
+        return AnalyticsOverview(
+            total_chats=fb["total_chats"],
+            total_documents=fb["total_documents"],
+            avg_response_time_ms=fb["avg_response_time_ms"],
+            top_categories=fb["top_categories"],
+            daily_chat_counts=fb["daily_chat_counts"],
+            helpful_percentage=fb["helpful_percentage"],
+            avg_confidence=fb["avg_confidence"],
+            hallucination_rate=fb["hallucination_rate"],
+            recent_chats=fb["recent_chats"],
+            system_health=system_health,
+        )
 
 
 # ── Chat History Management ────────────────────────────────
@@ -391,35 +416,65 @@ async def get_all_chats(
     admin: str = Depends(get_current_admin)
 ):
     """Fetch complete chat history (paginated)."""
-    result = await db.execute(
-        select(ChatHistory)
-        .order_by(desc(ChatHistory.created_at))
-        .offset(offset)
-        .limit(limit)
-    )
-    chats = result.scalars().all()
-    
-    total_res = await db.execute(select(func.count(ChatHistory.id)))
-    total_count = total_res.scalar() or 0
-    
-    return {
-        "total": total_count,
-        "chats": [
-            {
-                "id": c.id,
-                "question": c.question,
-                "answer": c.answer,
-                "intent": c.intent,
-                "confidence": c.confidence,
-                "response_time_ms": c.response_time_ms,
-                "was_helpful": c.was_helpful,
-                "created_at": c.created_at,
-                "session_id": c.session_id,
-                "citations": c.citations or [],
-                "chunks_count": len(c.citations or []),
-            } for c in chats
-        ]
-    }
+    try:
+        result = await db.execute(
+            select(ChatHistory)
+            .order_by(desc(ChatHistory.created_at))
+            .offset(offset)
+            .limit(limit)
+        )
+        chats = result.scalars().all()
+
+        total_res = await db.execute(select(func.count(ChatHistory.id)))
+        total_count = total_res.scalar() or 0
+
+        return {
+            "total": total_count,
+            "chats": [
+                {
+                    "id": c.id,
+                    "question": c.question,
+                    "answer": c.answer,
+                    "intent": c.intent,
+                    "confidence": c.confidence,
+                    "response_time_ms": c.response_time_ms,
+                    "was_helpful": c.was_helpful,
+                    "created_at": c.created_at,
+                    "session_id": c.session_id,
+                    "citations": c.citations or [],
+                    "chunks_count": len(c.citations or []),
+                } for c in chats
+            ]
+        }
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        fb = get_fallback_analytics()
+        all_pairs = fb["all_pairs"]
+        sliced = all_pairs[offset : offset + limit]
+        return {
+            "total": len(all_pairs),
+            "chats": [
+                {
+                    "id": p["id"],
+                    "question": p["question"],
+                    "answer": p["full_answer"],
+                    "intent": p["intent"],
+                    "confidence": p["confidence"],
+                    "response_time_ms": p["response_time_ms"],
+                    "was_helpful": p["was_helpful"],
+                    "created_at": p["created_at"],
+                    "session_id": p["session_id"],
+                    "citations": p["citations"],
+                    "chunks_count": len(p["citations"]),
+                }
+                for p in sliced
+            ],
+        }
 
 
 @router.get("/chats/{chat_id}/chunks")
@@ -511,25 +566,34 @@ async def get_failed_queries(
     admin: str = Depends(get_current_admin)
 ):
     """Fetch queries that had low confidence (< 0.4) or were marked unhelpful."""
-    result = await db.execute(
-        select(ChatHistory)
-        .where((ChatHistory.confidence < 0.4) | (ChatHistory.was_helpful == False))
-        .order_by(desc(ChatHistory.created_at))
-        .limit(100)
-    )
-    chats = result.scalars().all()
-    return [
-        {
-            "id": c.id,
-            "question": c.question,
-            "answer": c.answer,
-            "intent": c.intent,
-            "confidence": c.confidence,
-            "was_helpful": c.was_helpful,
-            "created_at": c.created_at,
-            "session_id": c.session_id
-        } for c in chats
-    ]
+    try:
+        result = await db.execute(
+            select(ChatHistory)
+            .where((ChatHistory.confidence < 0.4) | (ChatHistory.was_helpful == False))
+            .order_by(desc(ChatHistory.created_at))
+            .limit(100)
+        )
+        chats = result.scalars().all()
+        return [
+            {
+                "id": c.id,
+                "question": c.question,
+                "answer": c.answer,
+                "intent": c.intent,
+                "confidence": c.confidence,
+                "was_helpful": c.was_helpful,
+                "created_at": c.created_at,
+                "session_id": c.session_id
+            } for c in chats
+        ]
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return []
 
 
 @router.get("/rl-audit")
@@ -539,78 +603,98 @@ async def get_rl_audit(
     admin: str = Depends(get_current_admin),
 ):
     """Return continuous RL reward/penalty audit ledger and top affected chunks."""
-    events_res = await db.execute(
-        select(RLEvent).order_by(desc(RLEvent.created_at)).limit(limit)
-    )
-    events = events_res.scalars().all()
+    try:
+        events_res = await db.execute(
+            select(RLEvent).order_by(desc(RLEvent.created_at)).limit(limit)
+        )
+        events = events_res.scalars().all()
 
-    total = len(events)
-    positive = sum(1 for e in events if e.reward > 0)
-    negative = sum(1 for e in events if e.reward < 0)
-    evictions = sum(1 for e in events if e.cache_evicted)
-    avg_reward = round(sum(e.reward for e in events) / total, 3) if total else 0.0
+        total = len(events)
+        positive = sum(1 for e in events if e.reward > 0)
+        negative = sum(1 for e in events if e.reward < 0)
+        evictions = sum(1 for e in events if e.cache_evicted)
+        avg_reward = round(sum(e.reward for e in events) / total, 3) if total else 0.0
 
-    pos_chunks_res = await db.execute(
-        select(DocumentChunk)
-        .where(DocumentChunk.rl_reward > 1.0)
-        .order_by(desc(DocumentChunk.rl_reward))
-        .limit(5)
-    )
-    neg_chunks_res = await db.execute(
-        select(DocumentChunk)
-        .where(DocumentChunk.rl_reward < 1.0)
-        .order_by(DocumentChunk.rl_reward)
-        .limit(5)
-    )
+        pos_chunks_res = await db.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.rl_reward > 1.0)
+            .order_by(desc(DocumentChunk.rl_reward))
+            .limit(5)
+        )
+        neg_chunks_res = await db.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.rl_reward < 1.0)
+            .order_by(DocumentChunk.rl_reward)
+            .limit(5)
+        )
 
-    return {
-        "summary": {
-            "total_events": total,
-            "positive_events": positive,
-            "negative_events": negative,
-            "cache_evictions": evictions,
-            "avg_reward": avg_reward,
-        },
-        "events": [
-            {
-                "id": e.id,
-                "chat_id": e.chat_id,
-                "session_id": e.session_id,
-                "user_identifier": e.user_identifier,
-                "intent": e.intent or "general",
-                "rating": e.rating,
-                "reward": e.reward,
-                "reward_delta": e.reward_delta,
-                "chunks_affected": e.chunks_affected,
-                "cache_evicted": e.cache_evicted,
-                "feedback_text": e.feedback_text,
-                "created_at": e.created_at.isoformat() if e.created_at else None,
-            }
-            for e in events
-        ],
-        "top_rewarded_chunks": [
-            {
-                "id": c.id,
-                "filename": c.filename or "Unknown",
-                "rl_reward": c.rl_reward,
-                "positive_count": c.rl_positive_count,
-                "negative_count": c.rl_negative_count,
-                "preview": c.chunk_text[:120],
-            }
-            for c in pos_chunks_res.scalars().all()
-        ],
-        "top_penalized_chunks": [
-            {
-                "id": c.id,
-                "filename": c.filename or "Unknown",
-                "rl_reward": c.rl_reward,
-                "positive_count": c.rl_positive_count,
-                "negative_count": c.rl_negative_count,
-                "preview": c.chunk_text[:120],
-            }
-            for c in neg_chunks_res.scalars().all()
-        ],
-    }
+        return {
+            "summary": {
+                "total_events": total,
+                "positive_events": positive,
+                "negative_events": negative,
+                "cache_evictions": evictions,
+                "avg_reward": avg_reward,
+            },
+            "events": [
+                {
+                    "id": e.id,
+                    "chat_id": e.chat_id,
+                    "session_id": e.session_id,
+                    "user_identifier": e.user_identifier,
+                    "intent": e.intent or "general",
+                    "rating": e.rating,
+                    "reward": e.reward,
+                    "reward_delta": e.reward_delta,
+                    "chunks_affected": e.chunks_affected,
+                    "cache_evicted": e.cache_evicted,
+                    "feedback_text": e.feedback_text,
+                    "created_at": e.created_at.isoformat() if e.created_at else None,
+                }
+                for e in events
+            ],
+            "top_rewarded_chunks": [
+                {
+                    "id": c.id,
+                    "filename": c.filename or "Unknown",
+                    "rl_reward": c.rl_reward,
+                    "positive_count": c.rl_positive_count,
+                    "negative_count": c.rl_negative_count,
+                    "preview": c.chunk_text[:120],
+                }
+                for c in pos_chunks_res.scalars().all()
+            ],
+            "top_penalized_chunks": [
+                {
+                    "id": c.id,
+                    "filename": c.filename or "Unknown",
+                    "rl_reward": c.rl_reward,
+                    "positive_count": c.rl_positive_count,
+                    "negative_count": c.rl_negative_count,
+                    "preview": c.chunk_text[:120],
+                }
+                for c in neg_chunks_res.scalars().all()
+            ],
+        }
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return {
+            "summary": {
+                "total_events": 0,
+                "positive_events": 0,
+                "negative_events": 0,
+                "cache_evictions": 0,
+                "avg_reward": 0.0,
+            },
+            "events": [],
+            "top_rewarded_chunks": [],
+            "top_penalized_chunks": [],
+        }
 
 
 # ── Document Management ────────────────────────────────────
@@ -622,20 +706,29 @@ async def get_crawl_logs(
     admin: str = Depends(get_current_admin),
 ):
     """Return recent web crawl runs (nightly 12 AM & manual)."""
-    res = await db.execute(select(CrawlLog).order_by(desc(CrawlLog.created_at)).limit(limit))
-    return [
-        {
-            "id": r.id,
-            "trigger": r.trigger,
-            "pages_processed": r.pages_processed,
-            "chunks_indexed": r.chunks_indexed,
-            "errors": r.errors,
-            "elapsed_seconds": r.elapsed_seconds,
-            "summary": r.summary,
-            "created_at": r.created_at.isoformat() if r.created_at else None,
-        }
-        for r in res.scalars().all()
-    ]
+    try:
+        res = await db.execute(select(CrawlLog).order_by(desc(CrawlLog.created_at)).limit(limit))
+        return [
+            {
+                "id": r.id,
+                "trigger": r.trigger,
+                "pages_processed": r.pages_processed,
+                "chunks_indexed": r.chunks_indexed,
+                "errors": r.errors,
+                "elapsed_seconds": r.elapsed_seconds,
+                "summary": r.summary,
+                "created_at": r.created_at.isoformat() if r.created_at else None,
+            }
+            for r in res.scalars().all()
+        ]
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return []
 
 
 @router.get("/documents")
@@ -644,17 +737,26 @@ async def list_documents(
     admin: str = Depends(get_current_admin)
 ):
     """List all ingested documents."""
-    result = await db.execute(select(Document).order_by(desc(Document.uploaded_at)))
-    docs = result.scalars().all()
-    return [
-        {
-            "id": d.id,
-            "filename": d.filename,
-            "category": d.category,
-            "chunk_count": d.chunk_count,
-            "created_at": d.uploaded_at
-        } for d in docs
-    ]
+    try:
+        result = await db.execute(select(Document).order_by(desc(Document.uploaded_at)))
+        docs = result.scalars().all()
+        return [
+            {
+                "id": d.id,
+                "filename": d.filename,
+                "category": d.category,
+                "chunk_count": d.chunk_count,
+                "created_at": d.uploaded_at
+            } for d in docs
+        ]
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return get_seed_documents()
 
 
 @router.get("/documents/search")
@@ -674,40 +776,47 @@ async def search_documents_and_chunks(
 
     search_pattern = f"%{cleaned_q}%"
 
-    # 1. Matching chunks with their parent document
-    chunk_stmt = (
-        select(
-            DocumentChunk.id.label("chunk_id"),
-            DocumentChunk.chunk_index,
-            DocumentChunk.chunk_text,
-            Document.id.label("doc_id"),
-            Document.filename,
-            Document.category,
-            Document.chunk_count,
-            Document.uploaded_at,
-        )
-        .join(Document, DocumentChunk.document_id == Document.id)
-        .where(DocumentChunk.chunk_text.ilike(search_pattern))
-        .order_by(Document.filename, DocumentChunk.chunk_index)
-        .limit(limit)
-    )
-    chunk_res = await db.execute(chunk_stmt)
-    chunk_rows = chunk_res.fetchall()
-
-    # 2. Matching documents by filename or category
-    doc_stmt = (
-        select(Document)
-        .where(
-            or_(
-                Document.filename.ilike(search_pattern),
-                Document.category.ilike(search_pattern),
+    try:
+        chunk_stmt = (
+            select(
+                DocumentChunk.id.label("chunk_id"),
+                DocumentChunk.chunk_index,
+                DocumentChunk.chunk_text,
+                Document.id.label("doc_id"),
+                Document.filename,
+                Document.category,
+                Document.chunk_count,
+                Document.uploaded_at,
             )
+            .join(Document, DocumentChunk.document_id == Document.id)
+            .where(DocumentChunk.chunk_text.ilike(search_pattern))
+            .order_by(Document.filename, DocumentChunk.chunk_index)
+            .limit(limit)
         )
-        .order_by(Document.filename)
-        .limit(50)
-    )
-    doc_res = await db.execute(doc_stmt)
-    doc_rows = doc_res.scalars().all()
+        chunk_res = await db.execute(chunk_stmt)
+        chunk_rows = chunk_res.fetchall()
+
+        doc_stmt = (
+            select(Document)
+            .where(
+                or_(
+                    Document.filename.ilike(search_pattern),
+                    Document.category.ilike(search_pattern),
+                )
+            )
+            .order_by(Document.filename)
+            .limit(50)
+        )
+        doc_res = await db.execute(doc_stmt)
+        doc_rows = doc_res.scalars().all()
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return search_seed_documents_grouped(cleaned_q, limit=limit)
 
     grouped = {}
     for r in chunk_rows:
@@ -776,20 +885,31 @@ async def list_document_chunks(
     admin: str = Depends(get_current_admin)
 ):
     """Get all text chunks for a specific document."""
-    result = await db.execute(
-        select(DocumentChunk)
-        .where(DocumentChunk.document_id == doc_id)
-        .order_by(DocumentChunk.chunk_index)
-    )
-    chunks = result.scalars().all()
-    return [
-        {
-            "id": c.id,
-            "chunk_index": c.chunk_index,
-            "content": c.chunk_text,
-            "token_count": len(c.chunk_text.split())
-        } for c in chunks
-    ]
+    if doc_id.startswith("seed-doc-"):
+        return get_seed_document_chunks(doc_id)
+    try:
+        result = await db.execute(
+            select(DocumentChunk)
+            .where(DocumentChunk.document_id == doc_id)
+            .order_by(DocumentChunk.chunk_index)
+        )
+        chunks = result.scalars().all()
+        return [
+            {
+                "id": c.id,
+                "chunk_index": c.chunk_index,
+                "content": c.chunk_text,
+                "token_count": len(c.chunk_text.split())
+            } for c in chunks
+        ]
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return get_seed_document_chunks(doc_id)
 
 
 class ChunkUpdateRequest(BaseModel):
@@ -882,8 +1002,17 @@ async def list_faqs(
     admin: str = Depends(get_current_admin)
 ):
     """List all FAQs."""
-    result = await db.execute(select(FAQEntry).order_by(desc(FAQEntry.priority)))
-    return result.scalars().all()
+    try:
+        result = await db.execute(select(FAQEntry).order_by(desc(FAQEntry.priority)))
+        return result.scalars().all()
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        return get_seed_faqs()
 
 
 @router.post("/faqs", response_model=FAQResponse)

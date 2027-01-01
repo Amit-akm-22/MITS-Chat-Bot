@@ -163,7 +163,12 @@ async def lifespan(app: FastAPI):
         logger.warning(f"⚠️ Column migration warning (may already exist): {e}")
 
     # 3. Initialize LangGraph PostgreSQL Checkpointer Pool
+    pg_pool = None
     try:
+        from app.services.fallback_store import can_resolve_db_host
+        if not await can_resolve_db_host(settings.postgres_psycopg_dsn):
+            raise OSError("PostgreSQL hostname could not be resolved via DNS")
+
         from psycopg_pool import AsyncConnectionPool
         from psycopg.rows import dict_row
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
@@ -176,17 +181,22 @@ async def lifespan(app: FastAPI):
             open=False,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         )
-        await asyncio.wait_for(pg_pool.open(), timeout=12.0)
+        await asyncio.wait_for(pg_pool.open(), timeout=8.0)
         checkpointer = AsyncPostgresSaver(pg_pool)
-        await asyncio.wait_for(checkpointer.setup(), timeout=12.0)
+        await asyncio.wait_for(checkpointer.setup(), timeout=8.0)
         app.state.pg_pool = pg_pool
         app.state.checkpointer = checkpointer
         set_graph_checkpointer(checkpointer)
         logger.info("✅ LangGraph AsyncPostgresSaver checkpointer pool initialized")
     except Exception as e:
+        if pg_pool is not None:
+            try:
+                await pg_pool.close()
+            except Exception:
+                pass
         app.state.pg_pool = None
         app.state.checkpointer = None
-        logger.warning(f"⚠️ LangGraph AsyncPostgresSaver init deferred (will initialize lazily): {e}")
+        logger.warning(f"⚠️ LangGraph AsyncPostgresSaver init skipped (using MemorySaver fallback): {e}")
 
     # 4. Run heavy warm-ups/seeding asynchronously so Render port scan succeeds immediately
     warmup_task = asyncio.create_task(_background_warmup())

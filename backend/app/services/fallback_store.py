@@ -9,16 +9,19 @@ grounded MITS Gwalior retrieval from bundled seed files.
 
 from __future__ import annotations
 
+import asyncio
 import csv
 import logging
 import math
 import re
+import socket
 import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import urlsplit
 
 logger = logging.getLogger(__name__)
 
@@ -66,6 +69,23 @@ def is_db_connection_error(exc: Exception) -> bool:
     if orig is not None and orig is not exc:
         return is_db_connection_error(orig)
     return False
+
+
+async def can_resolve_db_host(dsn: str, timeout: float = 1.5) -> bool:
+    """Quickly verify whether the PostgreSQL hostname in DSN resolves via DNS."""
+    try:
+        parts = urlsplit((dsn or "").strip())
+        host = parts.hostname
+        port = parts.port or 5432
+        if not host:
+            return False
+        await asyncio.wait_for(
+            asyncio.to_thread(socket.getaddrinfo, host, port, 0, socket.SOCK_STREAM),
+            timeout=timeout,
+        )
+        return True
+    except Exception:
+        return False
 
 
 @dataclass
@@ -479,3 +499,200 @@ def search_seed_knowledge(query: str, top_k: int = 8) -> List[Dict[str, Any]]:
 
     scored.sort(key=lambda pair: pair[0], reverse=True)
     return [item[1] for item in scored[:top_k]]
+
+
+def get_seed_documents() -> List[Dict[str, Any]]:
+    """Return bundled seed knowledge files as document entries for Admin fallback."""
+    chunks = _load_seed_corpus()
+    counts: Dict[str, int] = {}
+    for ch in chunks:
+        fn = ch.get("filename") or "unknown"
+        counts[fn] = counts.get(fn, 0) + 1
+
+    now_iso = datetime.now(timezone.utc).isoformat()
+    docs: List[Dict[str, Any]] = []
+    if "golden_knowledge.md" in counts:
+        docs.append({
+            "id": "seed-doc-golden",
+            "filename": "golden_knowledge.md (bundled fallback)",
+            "category": "general",
+            "chunk_count": counts["golden_knowledge.md"],
+            "created_at": now_iso,
+        })
+    if "mits_faqs.csv" in counts:
+        docs.append({
+            "id": "seed-doc-faqs",
+            "filename": "mits_faqs.csv (bundled fallback)",
+            "category": "faq",
+            "chunk_count": counts["mits_faqs.csv"],
+            "created_at": now_iso,
+        })
+    return docs
+
+
+def get_seed_document_chunks(doc_id: str) -> List[Dict[str, Any]]:
+    """Return chunks belonging to a bundled seed document entry."""
+    chunks = _load_seed_corpus()
+    target_fn = None
+    if doc_id == "seed-doc-golden":
+        target_fn = "golden_knowledge.md"
+    elif doc_id == "seed-doc-faqs":
+        target_fn = "mits_faqs.csv"
+    if not target_fn:
+        return []
+    return [
+        {
+            "id": ch["id"],
+            "chunk_index": ch["chunk_index"],
+            "content": ch["text"],
+            "token_count": len(ch["text"].split()),
+        }
+        for ch in chunks
+        if ch.get("filename") == target_fn
+    ]
+
+
+def search_seed_documents_grouped(query: str, limit: int = 100) -> Dict[str, Any]:
+    """Search bundled seed chunks cleanly when PostgreSQL is offline."""
+    cleaned = (query or "").strip().lower()
+    if not cleaned:
+        return {"query": "", "total_documents": 0, "total_chunks": 0, "documents": []}
+
+    chunks = _load_seed_corpus()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    grouped: Dict[str, Dict[str, Any]] = {}
+    matched_count = 0
+
+    for ch in chunks:
+        fn = ch.get("filename") or ""
+        text_val = ch.get("text") or ""
+        if cleaned in text_val.lower() or cleaned in fn.lower():
+            doc_id = "seed-doc-golden" if fn == "golden_knowledge.md" else "seed-doc-faqs"
+            if doc_id not in grouped:
+                grouped[doc_id] = {
+                    "id": doc_id,
+                    "filename": f"{fn} (bundled fallback)",
+                    "category": ch.get("category") or "general",
+                    "chunk_count": sum(1 for c in chunks if c.get("filename") == fn),
+                    "created_at": now_iso,
+                    "matched_chunks": [],
+                }
+            grouped[doc_id]["matched_chunks"].append({
+                "id": ch["id"],
+                "chunk_index": ch["chunk_index"],
+                "content": text_val,
+                "token_count": len(text_val.split()),
+            })
+            matched_count += 1
+            if matched_count >= limit:
+                break
+
+    docs_list = list(grouped.values())
+    return {
+        "query": query.strip(),
+        "total_documents": len(docs_list),
+        "total_chunks": matched_count,
+        "documents": docs_list,
+    }
+
+
+def get_seed_faqs() -> List[Dict[str, Any]]:
+    """Return bundled FAQs from mits_faqs.csv for Admin fallback."""
+    faq_path = _SEED_DIR / "mits_faqs.csv"
+    if not faq_path.exists():
+        return []
+    out: List[Dict[str, Any]] = []
+    try:
+        with faq_path.open("r", encoding="utf-8", errors="ignore", newline="") as f:
+            for i, row in enumerate(csv.DictReader(f)):
+                q = (row.get("question") or "").strip()
+                a = (row.get("answer") or "").strip()
+                if not q or not a:
+                    continue
+                try:
+                    prio = int(row.get("priority") or 50)
+                except ValueError:
+                    prio = 50
+                out.append({
+                    "id": f"seed-faq-{i}",
+                    "question": q,
+                    "answer": a,
+                    "category": (row.get("category") or "General").strip(),
+                    "priority": max(0, min(100, prio)),
+                    "is_active": True,
+                })
+    except Exception as e:
+        logger.warning(f"Failed loading bundled FAQs fallback: {e}")
+    return out
+
+
+def get_fallback_analytics() -> Dict[str, Any]:
+    """Compute live analytics snapshot from in-memory turns + bundled seed files."""
+    pairs: List[Dict[str, Any]] = []
+    intent_counts: Dict[str, int] = {}
+    daily_counts: Dict[str, int] = {}
+    confidences: List[float] = []
+
+    for msgs in fallback_store._messages.values():
+        pending_q: Optional[FallbackMessage] = None
+        for m in msgs:
+            if m.role == "user":
+                pending_q = m
+            elif m.role == "assistant" and pending_q is not None:
+                meta = m.metadata_json or {}
+                intent = str(meta.get("intent") or "general")
+                conf = float(meta.get("confidence") or 0.75)
+                confidences.append(conf)
+                intent_counts[intent] = intent_counts.get(intent, 0) + 1
+                day_key = m.created_at.strftime("%Y-%m-%d")
+                daily_counts[day_key] = daily_counts.get(day_key, 0) + 1
+                ans_text = m.content or ""
+                pairs.append({
+                    "id": str(meta.get("chat_history_id") or m.id),
+                    "question": pending_q.content,
+                    "answer": ans_text[:200] + "..." if len(ans_text) > 200 else ans_text,
+                    "full_answer": ans_text,
+                    "intent": intent,
+                    "confidence": conf,
+                    "response_time_ms": int(meta.get("response_time_ms") or 0),
+                    "was_helpful": None,
+                    "created_at": m.created_at,
+                    "session_id": m.conversation_id,
+                    "citations": meta.get("citations") or [],
+                })
+                pending_q = None
+
+    pairs.sort(key=lambda item: item["created_at"], reverse=True)
+    total_chats = len(pairs)
+    avg_conf = (sum(confidences) / len(confidences)) if confidences else 0.0
+    low_conf = sum(1 for c in confidences if c < 0.3)
+
+    return {
+        "total_chats": total_chats,
+        "total_documents": len(get_seed_documents()),
+        "avg_response_time_ms": 0.0,
+        "top_categories": [
+            {"name": k, "count": v}
+            for k, v in sorted(intent_counts.items(), key=lambda x: x[1], reverse=True)[:5]
+        ],
+        "daily_chat_counts": [
+            {"date": k, "count": v} for k, v in sorted(daily_counts.items())
+        ],
+        "helpful_percentage": 0.0,
+        "avg_confidence": round(avg_conf, 3),
+        "hallucination_rate": round((low_conf / total_chats * 100.0) if total_chats else 0.0, 2),
+        "recent_chats": [
+            {
+                "id": p["id"],
+                "question": p["question"],
+                "answer": p["answer"],
+                "intent": p["intent"],
+                "confidence": p["confidence"],
+                "response_time_ms": p["response_time_ms"],
+                "was_helpful": p["was_helpful"],
+                "created_at": p["created_at"],
+            }
+            for p in pairs[:10]
+        ],
+        "all_pairs": pairs,
+    }

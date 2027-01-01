@@ -60,6 +60,7 @@ from app.services.memory import (
     resolve_or_create_conversation,
 )
 from app.services.fallback_store import (
+    can_resolve_db_host,
     fallback_store,
     is_db_connection_error,
     search_seed_knowledge,
@@ -138,6 +139,8 @@ async def ensure_compiled_graph():
         pool = None
         try:
             import asyncio
+            if not await can_resolve_db_host(settings.postgres_psycopg_dsn):
+                raise OSError("PostgreSQL hostname could not be resolved via DNS")
             from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
             from psycopg.rows import dict_row
             from psycopg_pool import AsyncConnectionPool
