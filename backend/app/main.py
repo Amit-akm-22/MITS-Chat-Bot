@@ -5,6 +5,7 @@ Production-ready RAG chatbot for Madhav Institute of Technology & Science.
 Uses Ollama (Qwen 3B + 7B), pgvector (hybrid search), and LangGraph (orchestration).
 """
 
+import asyncio
 import time
 import logging
 from contextlib import asynccontextmanager
@@ -23,80 +24,50 @@ logger = logging.getLogger(__name__)
 
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    """Startup and shutdown events."""
-    logger.info("="*50)
-    logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
-    logger.info("="*50)
+async def _background_warmup() -> None:
+    """Run non-critical health checks, model preloading & golden knowledge seeding in background.
 
-    # 1. Check PostgreSQL + pgvector Connection
-    try:
-        await init_db()
-        logger.info("✅ PostgreSQL DB connected & pgvector initialized")
-    except Exception as e:
-        logger.error(f"❌ PostgreSQL connection failed: {e}")
+    Keeps FastAPI startup non-blocking so Render detects an open $PORT immediately (<2s).
+    """
+    logger.info("🔄 Running background warm-up tasks...")
 
-    # 2. Check Ollama Connection
     from app.services.llm_service import check_ollama_health
     try:
-        ollama_ok = await check_ollama_health()
+        ollama_ok = await asyncio.wait_for(check_ollama_health(), timeout=8.0)
         if ollama_ok:
-            logger.info(f"✅ Ollama connected at {settings.OLLAMA_BASE_URL} (Primary: {settings.OLLAMA_MODEL}, Escalation: {settings.OLLAMA_ESCALATION_MODEL})")
+            logger.info(f"✅ LLM API connected (Groq primary: {settings.GROQ_MODEL})")
         else:
-            logger.warning(f"⚠️ Ollama connection failed! Make sure Ollama is running.")
+            logger.warning("⚠️ LLM API health check failed (check GROQ_API_KEY).")
     except Exception as e:
-        logger.error(f"❌ Ollama connection error: {e}")
+        logger.warning(f"⚠️ LLM health check warning: {e}")
 
-    # Check embedding model
-    from app.services.embeddings import check_embedding_model, generate_embedding
+    from app.services.embeddings import check_embedding_model
     try:
-        emb_ok = await check_embedding_model()
-        if not emb_ok:
-            logger.warning(f"⚠️ Embedding model {settings.EMBEDDING_MODEL} not found in Ollama!")
+        emb_ok = await asyncio.wait_for(check_embedding_model(), timeout=5.0)
+        if emb_ok:
+            logger.info(f"✅ Ollama embedding model ready: {settings.EMBEDDING_MODEL} ({settings.EMBEDDING_DIMENSION}d)")
         else:
-            logger.info(f"✅ Embedding model ready: {settings.EMBEDDING_MODEL} ({settings.EMBEDDING_DIMENSION}d)")
-            # Warm‑up the embedding model to avoid lazy loading on first request
-            try:
-                await generate_embedding("warm up")
-                logger.info("✅ Embedding model warmed up")
-            except Exception as e:
-                logger.warning(f"⚠️ Embedding warm‑up failed: {e}")
+            logger.info("ℹ️ Ollama embedding service not detected — keyword/metadata/person hybrid fallback active")
     except Exception as e:
-        logger.error(f"❌ Embedding model error: {e}")
+        logger.info(f"ℹ️ Embedding check skipped ({e}) — keyword/metadata fallback active")
 
-    # 3. Check Redis Connection
     import redis.asyncio as redis
     try:
-        r = redis.from_url(settings.REDIS_URL)
+        r = redis.from_url(settings.REDIS_URL, socket_connect_timeout=2.0, socket_timeout=2.0)
         await r.ping()
-        logger.info(f"✅ Redis connected successfully at {settings.REDIS_URL}")
+        logger.info(f"✅ Redis connected successfully")
         await r.close()
     except Exception as e:
-        logger.error(f"❌ Redis connection failed: {e}")
+        logger.info(f"ℹ️ Redis unavailable ({e}) — PostgreSQL/in-memory fallback active")
 
-    # 4. Check Celery Connection
-    from app.celery_app import celery_app
-    try:
-        # Pinging Celery workers
-        i = celery_app.control.inspect()
-        active = i.active() if i else None
-        if active:
-            logger.info(f"✅ Celery workers connected: {list(active.keys())}")
-        else:
-            logger.warning("⚠️ No Celery workers found! Background tasks will be queued but not processed until a worker starts.")
-    except Exception as e:
-        logger.error(f"❌ Celery connection check failed: {e}")
-
-    # Pre-load reranker model
+    # Pre-load reranker model off the async event loop
     try:
         from app.services.reranker import get_reranker
-        get_reranker()
+        await asyncio.to_thread(get_reranker)
         logger.info("✅ Reranker model loaded (ms-marco-MiniLM-L-6-v2)")
     except Exception as e:
         logger.warning(f"⚠️ Reranker model failed to load: {e}")
 
-    # Initialize Langfuse
     try:
         from app.services.observability import observability
         if observability.client:
@@ -106,9 +77,37 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error(f"❌ Langfuse connection error: {e}")
 
-    # ── Column migration guard ─────────────────────────────
-    # Adds trust_score and source_type to existing document_chunks tables.
-    # Safe to run repeatedly (IF NOT EXISTS).
+    # Auto-seed Golden Knowledge (idempotent)
+    try:
+        from app.models.database import async_session
+        from app.services.ingestion_pipeline import seed_golden_knowledge_from_files
+        async with async_session() as db:
+            seeded = await seed_golden_knowledge_from_files(db)
+        if seeded:
+            logger.info(f"✅ Golden knowledge auto-seed complete: {seeded} chunks indexed")
+        else:
+            logger.info("ℹ️ Golden knowledge already present — skipping seed")
+    except Exception as e:
+        logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
+
+    logger.info("✅ Background warm-up complete.")
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Startup and shutdown events."""
+    logger.info("="*50)
+    logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
+    logger.info("="*50)
+
+    # 1. Check PostgreSQL + pgvector Connection (fast bounded wait so port binds promptly)
+    try:
+        await asyncio.wait_for(init_db(), timeout=15.0)
+        logger.info("✅ PostgreSQL DB connected & pgvector initialized")
+    except Exception as e:
+        logger.error(f"❌ PostgreSQL connection failed: {e}")
+
+    # 2. Column migration guard (safe IF NOT EXISTS)
     try:
         from sqlalchemy import text
         from app.models.database import engine
@@ -156,7 +155,7 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.warning(f"⚠️ Column migration warning (may already exist): {e}")
 
-    # ── Initialize LangGraph PostgreSQL Checkpointer Pool ───
+    # 3. Initialize LangGraph PostgreSQL Checkpointer Pool
     try:
         from psycopg_pool import AsyncConnectionPool
         from psycopg.rows import dict_row
@@ -170,9 +169,9 @@ async def lifespan(app: FastAPI):
             open=False,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         )
-        await pg_pool.open()
+        await asyncio.wait_for(pg_pool.open(), timeout=12.0)
         checkpointer = AsyncPostgresSaver(pg_pool)
-        await checkpointer.setup()
+        await asyncio.wait_for(checkpointer.setup(), timeout=12.0)
         app.state.pg_pool = pg_pool
         app.state.checkpointer = checkpointer
         set_graph_checkpointer(checkpointer)
@@ -180,29 +179,16 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         app.state.pg_pool = None
         app.state.checkpointer = None
-        logger.error(f"❌ LangGraph AsyncPostgresSaver init failed (will retry lazily): {e}")
+        logger.warning(f"⚠️ LangGraph AsyncPostgresSaver init deferred (will initialize lazily): {e}")
 
-    # ── Auto-seed Golden Knowledge ─────────────────────────
-    # Seeds verified MITS knowledge on first startup. Idempotent — the single
-    # implementation lives in ingestion_pipeline.seed_golden_knowledge_from_files
-    # (shared by the seed script, the admin reseed endpoint, and full_ingest.py).
-    try:
-        from app.models.database import async_session
-        from app.services.ingestion_pipeline import seed_golden_knowledge_from_files
-        async with async_session() as db:
-            seeded = await seed_golden_knowledge_from_files(db)
-        if seeded:
-            logger.info(f"✅ Golden knowledge auto-seed complete: {seeded} chunks indexed")
-        else:
-            logger.info("ℹ️ Golden knowledge already present — skipping seed")
-    except Exception as e:
-        logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
-
-    logger.info("="*50)
-    logger.info("✅ Startup checks complete. Application is ready.")
-    logger.info("="*50)
+    # 4. Run heavy warm-ups/seeding asynchronously so Render port scan succeeds immediately
+    warmup_task = asyncio.create_task(_background_warmup())
+    logger.info("⚡ Port bind ready — background warm-up running.")
 
     yield
+
+    if not warmup_task.done():
+        warmup_task.cancel()
 
     logger.info("Shutting down gracefully...")
     pg_pool = getattr(app.state, "pg_pool", None)

@@ -783,9 +783,11 @@ async def retrieve_node(state: ChatGraphState, config: RunnableConfig, writer: S
             except Exception as e:
                 logger.warning(f"Hybrid search failed for sub-query '{q_item[:50]}': {e}")
 
-        # 5. Cross-Encoder rerank using the contextualized standalone question!
+        # 5. Cross-Encoder rerank (offloaded to thread pool so CPU PyTorch never blocks event loop)
         if all_candidates:
-            reranked = rerank(
+            import asyncio
+            reranked = await asyncio.to_thread(
+                rerank,
                 question=ctx_q,
                 candidates=all_candidates,
                 top_k=settings.RERANK_TOP_K,

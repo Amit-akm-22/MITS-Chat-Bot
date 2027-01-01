@@ -1,14 +1,21 @@
 import type { NextConfig } from "next";
 
-const backendOrigin = (process.env.BACKEND_URL || "")
+const rawBackend = (
+  process.env.BACKEND_URL ||
+  process.env.NEXT_PUBLIC_API_URL ||
+  (process.env.VERCEL ? "https://mits-chat-bot-backend.onrender.com" : "")
+)
   .trim()
-  .replace(/\/+$/, "")
-  .replace(/\/api$/, "");
+  .replace(/\/+$/, "");
+
+const backendOrigin = rawBackend.endsWith("/api")
+  ? rawBackend.slice(0, -4)
+  : rawBackend;
 
 const nextConfig: NextConfig = {
-  output: "standalone",
+  ...(process.env.VERCEL ? {} : { output: "standalone" as const }),
   async rewrites() {
-    if (!backendOrigin) return [];
+    if (!backendOrigin || !/^https?:\/\//i.test(backendOrigin)) return [];
     return [
       {
         source: "/api/:path*",
