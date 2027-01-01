@@ -1133,32 +1133,84 @@ async def delete_faq(
 
 class CrawlRequest(BaseModel):
     seed_urls: Optional[List[str]] = None
+    max_pages: Optional[int] = None
+
+
+_active_crawl_task = None
+
+
+@router.get("/crawl/status")
+async def get_crawl_status(admin: str = Depends(get_current_admin)):
+    """Return live progress state for the currently running or most recent crawl."""
+    from app.services.crawl_progress import crawl_tracker
+    return crawl_tracker.snapshot()
+
+
+@router.post("/crawl/stop")
+async def stop_crawl(admin: str = Depends(get_current_admin)):
+    """Request graceful stop of the active web crawl."""
+    from app.services.crawl_progress import crawl_tracker
+    stopped = crawl_tracker.request_cancel()
+    return {
+        "status": "cancelling" if stopped else "idle",
+        "crawl": crawl_tracker.snapshot(),
+    }
 
 
 @router.post("/crawl")
 async def trigger_crawl(
-    background_tasks: BackgroundTasks,
     body: Optional[CrawlRequest] = None,
     url: str = None,
     max_pages: int = None,
     admin: str = Depends(get_current_admin)
 ):
-    """Trigger the smart crawler.
+    """Trigger the smart crawler with live progress tracking.
 
-    Optional JSON body: {"seed_urls": ["https://...", ...]} to pre-seed the
-    crawl queue with specific pages (e.g. all department sub-pages).
+    Optional JSON body: {"seed_urls": ["https://...", ...], "max_pages": 150}
     """
+    import asyncio
+    from app.services.crawl_progress import crawl_tracker
+
+    global _active_crawl_task
+    if crawl_tracker.is_running():
+        return {
+            "status": "already_running",
+            "message": "A crawl is already in progress.",
+            "crawl": crawl_tracker.snapshot(),
+        }
+
     seed_urls = (body.seed_urls if body else None) or []
+    target_url = (url or settings.SCRAPER_BASE_URL).strip()
+    resolved_max_pages = max(1, min(1000, max_pages or (body.max_pages if body and body.max_pages else None) or settings.SCRAPER_MAX_PAGES))
+
+    crawl_tracker.start(target_url=target_url, max_pages=resolved_max_pages)
 
     async def run_crawl_task():
         from app.models.database import async_session
         from app.services.ingestion_pipeline import crawl_and_ingest
-        async with async_session() as db:
-            logger.info(f"Starting background crawl | seed_urls={len(seed_urls)} | max_pages={max_pages}")
-            await crawl_and_ingest(db, base_url=url, max_pages=max_pages, seed_urls=seed_urls or None)
+        try:
+            async with async_session() as db:
+                logger.info(
+                    f"Starting background crawl | url={target_url} | seed_urls={len(seed_urls)} | max_pages={resolved_max_pages}"
+                )
+                await crawl_and_ingest(
+                    db,
+                    base_url=target_url,
+                    max_pages=resolved_max_pages,
+                    seed_urls=seed_urls or None,
+                    track_progress=True,
+                )
+        except Exception as exc:
+            logger.error(f"Background crawl failed: {exc}", exc_info=True)
+            if crawl_tracker.is_running():
+                crawl_tracker.finish(status="failed", error_message=str(exc))
 
-    background_tasks.add_task(run_crawl_task)
-    return {"status": "accepted", "message": f"Crawler started | {len(seed_urls)} seed URLs queued"}
+    _active_crawl_task = asyncio.create_task(run_crawl_task())
+    return {
+        "status": "accepted",
+        "message": f"Crawler started | limit={resolved_max_pages} pages",
+        "crawl": crawl_tracker.snapshot(),
+    }
 
 
 # ── Golden Knowledge ─────────────────────────────────────

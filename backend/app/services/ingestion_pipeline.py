@@ -482,27 +482,72 @@ async def crawl_and_ingest(
     base_url: str = None,
     max_pages: int = None,
     seed_urls: List[str] = None,
+    track_progress: bool = False,
 ) -> Dict:
     """
     Full pipeline: Crawl MITS website → Extract → Classify → Chunk → Embed → Store
 
     Returns stats about the crawl.
     """
+    from app.services.crawl_progress import crawl_tracker
+
     start = time.time()
 
+    def _on_crawler_progress(update: Dict) -> None:
+        if not track_progress:
+            return
+        evt = update.pop("event", None)
+        if evt:
+            crawl_tracker.add_event(evt[0], evt[1])
+        if crawl_tracker.cancel_requested and update.get("status") == "crawling":
+            update["status"] = "cancelling"
+        crawl_tracker.update(**update)
+
     # Step 1: Crawl
-    crawler = SmartCrawler(base_url=base_url, max_pages=max_pages, seed_urls=seed_urls)
+    crawler = SmartCrawler(
+        base_url=base_url,
+        max_pages=max_pages,
+        seed_urls=seed_urls,
+        on_progress=_on_crawler_progress if track_progress else None,
+        should_cancel=(lambda: crawl_tracker.cancel_requested) if track_progress else None,
+    )
     pages = await crawler.crawl()
 
     if not pages:
+        if track_progress:
+            crawl_tracker.finish(
+                status="cancelled" if crawl_tracker.cancel_requested else "completed",
+                phase="No new readable HTML pages returned." if not crawl_tracker.cancel_requested else None,
+            )
         return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
 
     total_chunks = 0
     pages_processed = 0
+    duplicates_skipped = 0
+    ingest_errors = 0
     ingested_doc_ids: List[str] = []
 
-    for page in pages:
+    if track_progress:
+        crawl_tracker.update(
+            status="cancelling" if crawl_tracker.cancel_requested else "ingesting",
+            phase=f"Indexing {len(pages)} crawled page(s) into PostgreSQL...",
+            pages_to_ingest=len(pages),
+            queue_remaining=0,
+        )
+        crawl_tracker.add_event("info", f"Crawl phase complete ({len(pages)} pages). Indexing into PostgreSQL...")
+
+    for idx, page in enumerate(pages, start=1):
+        if track_progress and crawl_tracker.cancel_requested:
+            crawl_tracker.add_event("warn", f"Stopped indexing cleanly after {pages_processed} page(s)")
+            break
+
         try:
+            if track_progress:
+                crawl_tracker.update(
+                    phase=f"Indexing page {idx}/{len(pages)}: {(page.get('title') or page['url'])[:60]}",
+                    current_url=page["url"],
+                )
+
             # Step 2: Classify
             classification = classify_page(url=page["url"], text=page["text"])
 
@@ -524,11 +569,17 @@ async def crawl_and_ingest(
                 )
             )
             if (existing.scalar() or 0) > 0:
+                duplicates_skipped += 1
+                if track_progress:
+                    crawl_tracker.update(duplicates_skipped=duplicates_skipped)
                 logger.debug(f"Skipping duplicate page: {page.get('url', '?')}")
                 continue
 
-            # Step 5: Embed
-            embeddings = await generate_embeddings_batch(chunks)
+            # Step 5: Embed (gracefully continue without vectors if Ollama is unavailable on cloud)
+            try:
+                embeddings = await generate_embeddings_batch(chunks)
+            except Exception:
+                embeddings = None
 
             # Step 6: Store
             doc_id = str(uuid.uuid4())
@@ -547,9 +598,6 @@ async def crawl_and_ingest(
                 metadata_json={
                     "trust_score": classification["trust_score"],
                     "department": classification["department"],
-                    # Keep source_type consistent with the chunk rows ("web_crawl");
-                    # the classifier's finer page type (website/notice/document)
-                    # is preserved separately as `page_type`.
                     "source_type": "web_crawl",
                     "page_type": classification["source_type"],
                     "content_hash": content_hash,
@@ -578,12 +626,29 @@ async def crawl_and_ingest(
 
             # ── Commit per-page so data is visible immediately ──
             await db.commit()
+            if track_progress:
+                crawl_tracker.update(
+                    pages_ingested=pages_processed,
+                    chunks_indexed=total_chunks,
+                )
+                crawl_tracker.add_event(
+                    "success",
+                    f"Indexed '{page_title[:55]}' (+{count} chunks, total {total_chunks})",
+                )
             logger.info(
                 f"Stored page {pages_processed}: '{page_title[:60]}' "
                 f"({count} chunks, total={total_chunks})"
             )
 
         except Exception as e:
+            ingest_errors += 1
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            if track_progress:
+                crawl_tracker.update(errors_count=len(crawler.errors) + ingest_errors)
+                crawl_tracker.add_event("warn", f"Failed indexing {page.get('url', '?')}: {e}")
             logger.error(f"Error ingesting page {page.get('url', '?')}: {e}")
 
     # Final commit (no-op if all per-page commits succeeded, but safe to call)
@@ -596,12 +661,13 @@ async def crawl_and_ingest(
 
     elapsed = round(time.time() - start, 1)
     result = {
-        "status": "completed",
+        "status": "cancelled" if (track_progress and crawl_tracker.cancel_requested) else "completed",
         "pages_processed": pages_processed,
         "chunks_indexed": total_chunks,
+        "duplicates_skipped": duplicates_skipped,
         "pdf_urls_found": len(crawler.pdf_urls),
-        "pdf_urls": list(dict.fromkeys(crawler.pdf_urls)),  # deduped, for downstream PDF ingestion
-        "errors": len(crawler.errors),
+        "pdf_urls": list(dict.fromkeys(crawler.pdf_urls)),
+        "errors": len(crawler.errors) + ingest_errors,
         "elapsed_seconds": elapsed,
     }
     logger.info(
@@ -613,7 +679,7 @@ async def crawl_and_ingest(
         summary_msg = (
             f"Added {total_chunks} new chunk(s) from {pages_processed} page(s)"
             if total_chunks > 0
-            else f"No new updates ({pages_processed} page(s) checked)"
+            else f"No new updates ({len(pages)} page(s) checked, {duplicates_skipped} unchanged)"
         )
         db.add(CrawlLog(
             trigger="scheduled_or_manual",
@@ -626,6 +692,10 @@ async def crawl_and_ingest(
         await db.commit()
     except Exception as log_err:
         logger.warning(f"Failed to save CrawlLog: {log_err}")
+
+    if track_progress:
+        crawl_tracker.finish(status=result["status"])
+
     return result
 
 

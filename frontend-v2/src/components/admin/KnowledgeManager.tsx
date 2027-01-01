@@ -4,7 +4,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import {
   Upload, Globe, CheckCircle2, AlertCircle, Loader2, Sparkles,
   Server, FileText, Database, X, Trash2, Search, ChevronDown,
-  ChevronRight, Pencil, Save, XCircle, RefreshCw, Zap
+  ChevronRight, Pencil, Save, XCircle, RefreshCw, Zap, Square, Activity
 } from "lucide-react";
 import { getApiUrl } from "@/lib/api-config";
 
@@ -32,6 +32,38 @@ interface SearchMatchedChunk {
 
 interface SearchDocumentResult extends DocumentData {
   matched_chunks: SearchMatchedChunk[];
+}
+
+interface CrawlEventLog {
+  ts: string;
+  level: string;
+  message: string;
+}
+
+interface LiveCrawlState {
+  job_id: string | null;
+  status: string;
+  is_running: boolean;
+  phase: string;
+  target_url: string;
+  current_url: string;
+  progress_percent: number;
+  max_pages: number;
+  visited_count: number;
+  scraped_count: number;
+  queue_remaining: number;
+  remaining_estimate: number;
+  discovered_total: number;
+  pages_to_ingest: number;
+  pages_ingested: number;
+  chunks_indexed: number;
+  duplicates_skipped: number;
+  pdfs_discovered: number;
+  errors_count: number;
+  error_message: string | null;
+  elapsed_seconds: number;
+  cancel_requested: boolean;
+  recent_events: CrawlEventLog[];
 }
 
 // ── Chunk Edit State per chunk id ──────────────────────────
@@ -264,6 +296,10 @@ export function KnowledgeManager({ token }: { token: string }) {
   const [uploadStatus, setUploadStatus] = useState<"idle" | "uploading" | "success" | "error">("idle");
   const [crawlStatus, setCrawlStatus] = useState<"idle" | "crawling" | "success" | "error">("idle");
   const [crawlUrl, setCrawlUrl] = useState("https://web.mitsgwalior.in/");
+  const [crawlMaxPages, setCrawlMaxPages] = useState<number>(150);
+  const [liveCrawl, setLiveCrawl] = useState<LiveCrawlState | null>(null);
+  const [isStoppingCrawl, setIsStoppingCrawl] = useState(false);
+  const lastIngestedRefreshRef = useRef<number>(0);
 
   const [documents, setDocuments] = useState<DocumentData[]>([]);
   const [selectedDoc, setSelectedDoc] = useState<DocumentData | null>(null);
@@ -339,7 +375,51 @@ export function KnowledgeManager({ token }: { token: string }) {
     }
   };
 
-  useEffect(() => { fetchDocuments(); }, [token]);
+  const fetchCrawlStatus = useCallback(async () => {
+    try {
+      const res = await fetch(getApiUrl("/admin/crawl/status"), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return null;
+      const data: LiveCrawlState = await res.json();
+      setLiveCrawl(data);
+      if (data.is_running) {
+        setCrawlStatus("crawling");
+        if (data.pages_ingested > lastIngestedRefreshRef.current && data.pages_ingested % 5 === 0) {
+          lastIngestedRefreshRef.current = data.pages_ingested;
+          fetchDocuments();
+        }
+      } else if (data.status === "completed") {
+        setCrawlStatus("idle");
+        setIsStoppingCrawl(false);
+        if (data.pages_ingested > 0 && lastIngestedRefreshRef.current !== -1) {
+          lastIngestedRefreshRef.current = -1;
+          fetchDocuments();
+        }
+      } else if (data.status === "cancelled" || data.status === "failed") {
+        setCrawlStatus("idle");
+        setIsStoppingCrawl(false);
+        fetchDocuments();
+      }
+      return data;
+    } catch (err) {
+      console.error("Failed to fetch crawl status:", err);
+      return null;
+    }
+  }, [token]);
+
+  useEffect(() => {
+    fetchDocuments();
+    fetchCrawlStatus();
+  }, [token]);
+
+  useEffect(() => {
+    if (!liveCrawl?.is_running && crawlStatus !== "crawling") return;
+    const timer = setInterval(() => {
+      fetchCrawlStatus();
+    }, 1200);
+    return () => clearInterval(timer);
+  }, [liveCrawl?.is_running, crawlStatus, fetchCrawlStatus]);
 
   // Debounced unified search
   useEffect(() => {
@@ -427,21 +507,44 @@ export function KnowledgeManager({ token }: { token: string }) {
   };
 
   const handleCrawl = async () => {
+    lastIngestedRefreshRef.current = 0;
+    setIsStoppingCrawl(false);
     setCrawlStatus("crawling");
     try {
-      const res = await fetch(getApiUrl(`/admin/crawl?url=${encodeURIComponent(crawlUrl)}`), {
-        method: "POST",
-        headers: { Authorization: `Bearer ${token}` },
-      });
+      const res = await fetch(
+        getApiUrl(`/admin/crawl?url=${encodeURIComponent(crawlUrl)}&max_pages=${crawlMaxPages}`),
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
       if (res.ok) {
-        setCrawlStatus("success");
-        setTimeout(() => setCrawlStatus("idle"), 3000);
+        const data = await res.json();
+        if (data.crawl) setLiveCrawl(data.crawl);
+        await fetchCrawlStatus();
       } else {
         throw new Error("Crawl failed");
       }
     } catch (err) {
       setCrawlStatus("error");
       setTimeout(() => setCrawlStatus("idle"), 3000);
+    }
+  };
+
+  const handleStopCrawl = async () => {
+    setIsStoppingCrawl(true);
+    try {
+      const res = await fetch(getApiUrl("/admin/crawl/stop"), {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      if (res.ok) {
+        const data = await res.json();
+        if (data.crawl) setLiveCrawl(data.crawl);
+      }
+    } catch (err) {
+      console.error("Failed to stop crawl:", err);
+      setIsStoppingCrawl(false);
     }
   };
 
@@ -583,20 +686,124 @@ Here is the raw text to convert:
               <p className="text-xs text-slate-500 font-medium">Automated Scraping</p>
             </div>
           </div>
-          <p className="text-sm text-slate-500 mb-8 leading-relaxed">Trigger the AI web scraper to crawl the official MITS website. This runs as a background celery task and automatically vectorizes outdated content.</p>
-          <div className="space-y-5 flex-1">
-            <div>
-              <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 mb-1.5 block">Target Entry URL</label>
-              <input type="text" value={crawlUrl} onChange={(e) => setCrawlUrl(e.target.value)} className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3.5 px-4 outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 transition-all text-sm font-medium text-slate-700" />
+          <p className="text-sm text-slate-500 mb-6 leading-relaxed">Trigger the AI web scraper to crawl the official MITS website and watch real-time progress as pages are discovered, chunked, and indexed into PostgreSQL.</p>
+          <div className="space-y-4 flex-1">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="sm:col-span-2">
+                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 mb-1.5 block">Target Entry URL</label>
+                <input type="text" value={crawlUrl} onChange={(e) => setCrawlUrl(e.target.value)} disabled={Boolean(liveCrawl?.is_running)} className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-4 outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 transition-all text-sm font-medium text-slate-700 disabled:opacity-60" />
+              </div>
+              <div>
+                <label className="text-[10px] font-bold text-slate-400 uppercase tracking-widest ml-1 mb-1.5 block">Page Limit</label>
+                <select value={crawlMaxPages} onChange={(e) => setCrawlMaxPages(Number(e.target.value))} disabled={Boolean(liveCrawl?.is_running)} className="w-full bg-slate-50 border border-slate-200 rounded-xl py-3 px-3 outline-none focus:border-emerald-500 focus:ring-4 focus:ring-emerald-500/10 transition-all text-sm font-semibold text-slate-700 disabled:opacity-60">
+                  <option value={50}>50 pages (Quick)</option>
+                  <option value={150}>150 pages</option>
+                  <option value={300}>300 pages (Full)</option>
+                  <option value={500}>500 pages</option>
+                </select>
+              </div>
             </div>
-            <div className="bg-amber-50/80 border border-amber-200/50 rounded-2xl p-5 flex gap-4 items-start">
-              <div className="bg-amber-100 p-2 rounded-full mt-0.5"><AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" /></div>
-              <p className="text-xs text-amber-800 leading-relaxed font-medium">Full site crawls may take several minutes and consume significant GPU processing power for embedding. Only run this during off-peak hours to avoid impacting chat latency.</p>
-            </div>
+
+            {liveCrawl && liveCrawl.status !== "idle" ? (
+              <div className="bg-slate-50 border border-slate-200/80 rounded-2xl p-4 space-y-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2">
+                    <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold uppercase tracking-wider ${
+                      liveCrawl.status === "completed"
+                        ? "bg-emerald-100 text-emerald-700"
+                        : liveCrawl.status === "failed"
+                        ? "bg-red-100 text-red-700"
+                        : liveCrawl.status === "cancelled"
+                        ? "bg-amber-100 text-amber-700"
+                        : "bg-indigo-100 text-indigo-700"
+                    }`}>
+                      {liveCrawl.is_running ? <Loader2 className="w-3 h-3 animate-spin" /> : <Activity className="w-3 h-3" />}
+                      {liveCrawl.status}
+                    </span>
+                    <span className="text-xs font-semibold text-slate-600">{liveCrawl.elapsed_seconds}s elapsed</span>
+                  </div>
+                  <span className="text-sm font-extrabold text-emerald-700">{liveCrawl.progress_percent}%</span>
+                </div>
+
+                {/* Progress Bar */}
+                <div className="w-full h-2.5 bg-slate-200 rounded-full overflow-hidden">
+                  <div
+                    className={`h-full transition-all duration-500 rounded-full ${
+                      liveCrawl.status === "failed"
+                        ? "bg-red-500"
+                        : liveCrawl.status === "cancelled"
+                        ? "bg-amber-500"
+                        : "bg-gradient-to-r from-emerald-500 to-teal-500"
+                    }`}
+                    style={{ width: `${liveCrawl.progress_percent}%` }}
+                  />
+                </div>
+
+                {/* What it is doing right now */}
+                <div className="text-xs">
+                  <p className="font-semibold text-slate-800 truncate" title={liveCrawl.phase}>{liveCrawl.phase}</p>
+                  {liveCrawl.current_url && (
+                    <p className="text-[11px] font-mono text-slate-500 truncate mt-0.5" title={liveCrawl.current_url}>
+                      URL: {liveCrawl.current_url}
+                    </p>
+                  )}
+                </div>
+
+                {/* Done vs Left Counters */}
+                <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                  <div className="bg-white border border-slate-200/70 rounded-xl px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Done (Pages)</div>
+                    <div className="text-sm font-extrabold text-slate-900">{liveCrawl.scraped_count} <span className="text-[11px] font-medium text-slate-400">/ {liveCrawl.max_pages}</span></div>
+                  </div>
+                  <div className="bg-white border border-slate-200/70 rounded-xl px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Left in Queue</div>
+                    <div className="text-sm font-extrabold text-indigo-700">{liveCrawl.remaining_estimate} <span className="text-[11px] font-medium text-slate-400">({liveCrawl.queue_remaining} q)</span></div>
+                  </div>
+                  <div className="bg-white border border-slate-200/70 rounded-xl px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">Stored DB</div>
+                    <div className="text-sm font-extrabold text-emerald-700">{liveCrawl.pages_ingested} docs <span className="text-[11px] font-medium text-slate-400">({liveCrawl.chunks_indexed} ch)</span></div>
+                  </div>
+                  <div className="bg-white border border-slate-200/70 rounded-xl px-3 py-2">
+                    <div className="text-[10px] font-bold uppercase text-slate-400">PDFs / Errors</div>
+                    <div className="text-sm font-extrabold text-slate-800">{liveCrawl.pdfs_discovered} <span className="text-[11px] font-medium text-slate-400">pdf</span> / <span className={liveCrawl.errors_count > 0 ? "text-amber-600" : "text-slate-600"}>{liveCrawl.errors_count}</span></div>
+                  </div>
+                </div>
+
+                {/* Live Activity Log */}
+                {liveCrawl.recent_events && liveCrawl.recent_events.length > 0 && (
+                  <div className="bg-slate-900 text-slate-200 rounded-xl p-3 max-h-32 overflow-y-auto font-mono text-[11px] space-y-1 custom-scrollbar">
+                    {[...liveCrawl.recent_events].reverse().slice(0, 12).map((ev, i) => (
+                      <div key={i} className="flex items-start gap-2 leading-snug">
+                        <span className="text-slate-500 shrink-0">{ev.ts}</span>
+                        <span className={
+                          ev.level === "success" ? "text-emerald-400" :
+                          ev.level === "warn" ? "text-amber-300" :
+                          ev.level === "error" ? "text-red-400" : "text-slate-200"
+                        }>{ev.message}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="bg-amber-50/80 border border-amber-200/50 rounded-2xl p-5 flex gap-4 items-start">
+                <div className="bg-amber-100 p-2 rounded-full mt-0.5"><AlertCircle className="w-4 h-4 text-amber-600 flex-shrink-0" /></div>
+                <p className="text-xs text-amber-800 leading-relaxed font-medium">Full site crawls may take a few minutes depending on page limit. Click below to start and monitor every page &amp; chunk live.</p>
+              </div>
+            )}
           </div>
-          <button onClick={handleCrawl} disabled={crawlStatus === "crawling"} className="w-full mt-8 bg-slate-900 hover:bg-emerald-600 disabled:bg-slate-100 disabled:text-slate-400 text-white font-bold py-3.5 rounded-xl transition-all duration-300 shadow-lg disabled:shadow-none flex items-center justify-center gap-2 group/btn">
-            {crawlStatus === "crawling" ? (<><Loader2 className="w-5 h-5 animate-spin" /> Crawler Initialized...</>) : crawlStatus === "success" ? (<><CheckCircle2 className="w-5 h-5 text-emerald-400" /> Background Task Started</>) : crawlStatus === "error" ? (<><AlertCircle className="w-5 h-5 text-red-400" /> Trigger Failed</>) : (<><Globe className="w-4 h-4 group-hover/btn:animate-pulse" /> Initialize Web Crawl</>)}
-          </button>
+
+          <div className="mt-6 flex items-center gap-3">
+            <button onClick={handleCrawl} disabled={Boolean(liveCrawl?.is_running) || crawlStatus === "crawling"} className="flex-1 bg-slate-900 hover:bg-emerald-600 disabled:bg-slate-100 disabled:text-slate-400 text-white font-bold py-3.5 rounded-xl transition-all duration-300 shadow-lg disabled:shadow-none flex items-center justify-center gap-2 group/btn">
+              {(liveCrawl?.is_running || crawlStatus === "crawling") ? (<><Loader2 className="w-5 h-5 animate-spin" /> Crawling Live ({liveCrawl?.progress_percent ?? 0}%)...</>) : crawlStatus === "error" ? (<><AlertCircle className="w-5 h-5 text-red-400" /> Trigger Failed</>) : (<><Globe className="w-4 h-4 group-hover/btn:animate-pulse" /> Initialize Web Crawl</>)}
+            </button>
+            {liveCrawl?.is_running && (
+              <button onClick={handleStopCrawl} disabled={isStoppingCrawl || liveCrawl.cancel_requested} className="px-4 py-3.5 rounded-xl bg-red-50 hover:bg-red-100 text-red-700 border border-red-200 font-bold text-xs flex items-center gap-1.5 transition-all disabled:opacity-50">
+                <Square className="w-3.5 h-3.5 fill-current" />
+                {isStoppingCrawl || liveCrawl.cancel_requested ? "Stopping..." : "Stop"}
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

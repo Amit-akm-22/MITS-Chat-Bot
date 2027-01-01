@@ -24,7 +24,7 @@ import re
 import xml.etree.ElementTree as ET
 from collections import deque
 from datetime import datetime, timezone
-from typing import Dict, List, Optional, Set
+from typing import Any, Callable, Dict, List, Optional, Set
 from urllib.parse import urljoin, urlparse, urlunparse, urldefrag, parse_qs, urlencode
 
 import httpx
@@ -228,17 +228,36 @@ class SmartCrawler:
         crawler.errors         →  List[{"url", "error"}]
     """
 
-    def __init__(self, base_url: str = None, max_pages: int = None, seed_urls: List[str] = None):
-        self.base_url   = _normalize_url((base_url or settings.SCRAPER_BASE_URL).rstrip("/"))
-        self.max_pages  = max_pages or settings.SCRAPER_MAX_PAGES
-        self.verify_ssl = getattr(settings, "SCRAPER_VERIFY_SSL", True)
-        self.seed_urls  = [_normalize_url(u) for u in (seed_urls or [])]
+    def __init__(
+        self,
+        base_url: str = None,
+        max_pages: int = None,
+        seed_urls: List[str] = None,
+        on_progress: Optional[Callable[[Dict[str, Any]], None]] = None,
+        should_cancel: Optional[Callable[[], bool]] = None,
+    ):
+        self.base_url      = _normalize_url((base_url or settings.SCRAPER_BASE_URL).rstrip("/"))
+        self.max_pages     = max_pages or settings.SCRAPER_MAX_PAGES
+        self.verify_ssl    = getattr(settings, "SCRAPER_VERIFY_SSL", True)
+        self.seed_urls     = [_normalize_url(u) for u in (seed_urls or [])]
+        self.on_progress   = on_progress
+        self.should_cancel = should_cancel
 
         # State reset on each crawl() call
         self.visited:       Set[str]   = set()
         self.scraped_pages: List[Dict] = []
         self.pdf_urls:      List[str]  = []
         self.errors:        List[Dict] = []
+
+    def _emit_progress(self, payload: Dict[str, Any]) -> None:
+        if self.on_progress is not None:
+            try:
+                self.on_progress(payload)
+            except Exception as e:
+                logger.debug(f"Crawl progress callback ignored error: {e}")
+
+    def _is_cancelled(self) -> bool:
+        return bool(self.should_cancel is not None and self.should_cancel())
 
     # ── Public API ───────────────────────────────────────
 
@@ -259,6 +278,12 @@ class SmartCrawler:
         queue: deque[str] = deque([start_norm])
 
         # Sitemap seeding (best-effort; failures never abort the crawl)
+        self._emit_progress({
+            "status": "discovering",
+            "phase": "Discovering robots.txt & sitemap.xml...",
+            "current_url": self.base_url,
+            "queue_remaining": len(queue),
+        })
         try:
             sitemap_urls = await _discover_sitemap_urls(self.base_url, self.verify_ssl)
             for u in sitemap_urls:
@@ -266,6 +291,11 @@ class SmartCrawler:
                     queue.append(u)
             if sitemap_urls:
                 logger.info(f"Sitemap seeded {len(sitemap_urls)} additional URLs into queue")
+                self._emit_progress({
+                    "event": ("info", f"Sitemap discovered {len(sitemap_urls)} URL(s)"),
+                    "queue_remaining": len(queue),
+                    "discovered_total": len(queue),
+                })
         except Exception as e:
             logger.warning(f"Sitemap discovery failed (non-fatal): {e}")
 
@@ -279,6 +309,13 @@ class SmartCrawler:
             seed_deque.extend(queue)   # existing queue goes after seeds
             queue = seed_deque
             logger.info(f"Manual seed URLs injected: {len(self.seed_urls)} URLs at front of queue")
+
+        self._emit_progress({
+            "status": "crawling",
+            "phase": "Crawling website pages...",
+            "queue_remaining": len(queue),
+            "discovered_total": len(queue),
+        })
 
         logger.info("=" * 60)
         logger.info("WEB CRAWL")
@@ -308,7 +345,7 @@ class SmartCrawler:
                 logger.warning(
                     "crawl4ai not installed — falling back to httpx + trafilatura crawler."
                 )
-                return await self._crawl_with_httpx(queue, set())
+                return await self._crawl_with_httpx(queue)
 
         # Build configs
         if _crawl4ai_full and BrowserConfig is not None:
@@ -340,6 +377,10 @@ class SmartCrawler:
             crawler_kwargs = {"config": browser_cfg} if browser_cfg is not None else {}
             async with AsyncWebCrawler(**crawler_kwargs) as crawler:
                 while queue and len(self.scraped_pages) < self.max_pages:
+                    if self._is_cancelled():
+                        logger.info("Crawl4AI loop stopped cleanly on cancellation request")
+                        break
+
                     # Safety: cap queue to avoid memory issues with large sites
                     if len(queue) > MAX_QUEUE_SIZE:
                         logger.warning(f"Queue exceeded {MAX_QUEUE_SIZE} — trimming")
@@ -367,6 +408,17 @@ class SmartCrawler:
 
                     self.visited.add(url)
                     pages_discovered += 1
+                    self._emit_progress({
+                        "status": "crawling",
+                        "phase": f"Fetching {url}",
+                        "current_url": url,
+                        "visited_count": len(self.visited),
+                        "scraped_count": len(self.scraped_pages),
+                        "queue_remaining": len(queue),
+                        "discovered_total": len(self.visited) + len(queue),
+                        "pdfs_discovered": len(self.pdf_urls),
+                        "errors_count": len(self.errors),
+                    })
 
                     # ── Crawl4AI fetch + render ────────────
                     try:
@@ -375,6 +427,10 @@ class SmartCrawler:
                     except Exception as e:
                         self.errors.append({"url": url, "error": f"crawl4ai: {e}"})
                         logger.warning(f"Crawl4AI error on {url}: {e}")
+                        self._emit_progress({
+                            "errors_count": len(self.errors),
+                            "event": ("warn", f"Crawl error on {url}: {e}"),
+                        })
                         await asyncio.sleep(0.3)
                         continue
 
@@ -382,6 +438,10 @@ class SmartCrawler:
                         err_msg = getattr(result, "error_message", "unknown error")
                         self.errors.append({"url": url, "error": err_msg})
                         logger.warning(f"Crawl failed [{url}]: {err_msg}")
+                        self._emit_progress({
+                            "errors_count": len(self.errors),
+                            "event": ("warn", f"Failed ({err_msg}) on {url}"),
+                        })
                         continue
 
                     # ── Content extraction ─────────────────
@@ -401,6 +461,14 @@ class SmartCrawler:
                         f"[{len(self.scraped_pages)}/{self.max_pages}] "
                         f"{page_data['title'][:70]}  ({url})"
                     )
+                    self._emit_progress({
+                        "visited_count": len(self.visited),
+                        "scraped_count": len(self.scraped_pages),
+                        "queue_remaining": len(queue),
+                        "discovered_total": len(self.visited) + len(queue),
+                        "pdfs_discovered": len(self.pdf_urls),
+                        "event": ("info", f"Scraped [{len(self.scraped_pages)}/{self.max_pages}] {page_data['title'][:70]}"),
+                    })
 
                     # Polite delay
                     await asyncio.sleep(settings.SCRAPER_DELAY)
@@ -423,9 +491,19 @@ class SmartCrawler:
 
         return self.scraped_pages
 
-    async def _crawl_with_httpx(self, queue: deque, visited: Set[str]) -> List[Dict]:
+    async def _crawl_with_httpx(self, queue: deque, visited: Optional[Set[str]] = None) -> List[Dict]:
         """Lightweight httpx + BeautifulSoup + trafilatura fallback when Crawl4AI is unavailable."""
         from bs4 import BeautifulSoup
+
+        if visited is not None and visited is not self.visited:
+            self.visited.update(visited)
+
+        self._emit_progress({
+            "status": "crawling",
+            "phase": "Crawling website pages (HTTP scraper)...",
+            "queue_remaining": len(queue),
+            "discovered_total": len(self.visited) + len(queue),
+        })
 
         async with httpx.AsyncClient(
             timeout=REQUEST_TIMEOUT,
@@ -433,12 +511,32 @@ class SmartCrawler:
             verify=self.verify_ssl,
             headers={"User-Agent": "Mozilla/5.0 (compatible; MITS-AI-Bot/2.0)"},
         ) as client:
-            while queue and len(self.scraped_pages) < self.max_pages and len(visited) < MAX_QUEUE_SIZE:
+            while queue and len(self.scraped_pages) < self.max_pages and len(self.visited) < MAX_QUEUE_SIZE:
+                if self._is_cancelled():
+                    logger.info("HTTP crawler loop stopped cleanly on cancellation request")
+                    break
+
                 url = queue.popleft()
                 norm_url = _normalize_url(url)
-                if norm_url in visited or not _is_allowed_domain(norm_url):
+                if norm_url in self.visited or not _is_allowed_domain(norm_url) or _should_skip(norm_url):
                     continue
-                visited.add(norm_url)
+                if _is_pdf(norm_url):
+                    if norm_url not in self.pdf_urls:
+                        self.pdf_urls.append(norm_url)
+                    continue
+
+                self.visited.add(norm_url)
+                self._emit_progress({
+                    "status": "crawling",
+                    "phase": f"Fetching {norm_url}",
+                    "current_url": norm_url,
+                    "visited_count": len(self.visited),
+                    "scraped_count": len(self.scraped_pages),
+                    "queue_remaining": len(queue),
+                    "discovered_total": len(self.visited) + len(queue),
+                    "pdfs_discovered": len(self.pdf_urls),
+                    "errors_count": len(self.errors),
+                })
 
                 try:
                     resp = await client.get(norm_url)
@@ -465,14 +563,28 @@ class SmartCrawler:
 
                     for a in soup.find_all("a", href=True):
                         nxt = _normalize_url(urljoin(norm_url, a["href"]))
-                        if nxt not in visited and _is_allowed_domain(nxt):
-                            if nxt.lower().endswith(".pdf"):
+                        if nxt not in self.visited and _is_allowed_domain(nxt) and not _should_skip(nxt):
+                            if _is_pdf(nxt):
                                 if nxt not in self.pdf_urls:
                                     self.pdf_urls.append(nxt)
-                            else:
+                            elif len(queue) < MAX_QUEUE_SIZE:
                                 queue.append(nxt)
+
+                    if len(text.strip()) >= MIN_TEXT_LENGTH:
+                        self._emit_progress({
+                            "visited_count": len(self.visited),
+                            "scraped_count": len(self.scraped_pages),
+                            "queue_remaining": len(queue),
+                            "discovered_total": len(self.visited) + len(queue),
+                            "pdfs_discovered": len(self.pdf_urls),
+                            "event": ("info", f"Scraped [{len(self.scraped_pages)}/{self.max_pages}] {title[:70]}"),
+                        })
                 except Exception as e:
                     self.errors.append({"url": norm_url, "error": f"httpx: {e}"})
+                    self._emit_progress({
+                        "errors_count": len(self.errors),
+                        "event": ("warn", f"HTTP error on {norm_url}: {e}"),
+                    })
 
                 delay_sec = getattr(self, "delay", getattr(settings, "SCRAPER_DELAY", 1.0))
                 if delay_sec > 0:
