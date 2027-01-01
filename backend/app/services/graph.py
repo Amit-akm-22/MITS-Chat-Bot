@@ -59,6 +59,11 @@ from app.services.memory import (
     persist_turn,
     resolve_or_create_conversation,
 )
+from app.services.fallback_store import (
+    fallback_store,
+    is_db_connection_error,
+    search_seed_knowledge,
+)
 from app.services.nlp_postprocessor import postprocess_response
 from app.services.nlp_preprocessor import preprocess_query
 from app.services.observability import trace_generation, trace_span
@@ -85,6 +90,7 @@ class GraphRuntime:
     guest_token: Optional[str] = None
     owns_db_session: bool = False
     auto_commit: bool = True
+    db_available: bool = True
 
 
 # ── Checkpointer & Compiled Graph Lifecycle ───────────────────────────────────
@@ -129,7 +135,9 @@ async def ensure_compiled_graph():
 
     builder = _build_workflow()
     if _checkpointer is None:
+        pool = None
         try:
+            import asyncio
             from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
             from psycopg.rows import dict_row
             from psycopg_pool import AsyncConnectionPool
@@ -141,14 +149,19 @@ async def ensure_compiled_graph():
                 open=False,
                 kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
             )
-            await pool.open()
+            await asyncio.wait_for(pool.open(), timeout=5.0)
             saver = AsyncPostgresSaver(pool)
-            await saver.setup()
+            await asyncio.wait_for(saver.setup(), timeout=5.0)
             _owned_pool = pool
             _checkpointer = saver
             logger.info("✅ Initialized AsyncPostgresSaver checkpointer for LangGraph workflow")
         except Exception as e:
-            logger.warning(f"⚠️ PostgreSQL checkpointer unavailable, falling back to InMemorySaver: {e}")
+            if pool is not None:
+                try:
+                    await pool.close()
+                except Exception:
+                    pass
+            logger.warning(f"⚠️ PostgreSQL checkpointer unavailable, falling back to MemorySaver: {e}")
             from langgraph.checkpoint.memory import MemorySaver
 
             _checkpointer = MemorySaver()
@@ -291,41 +304,69 @@ def _format_citations(chunks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 async def load_context_node(state: ChatGraphState, config: RunnableConfig, writer: StreamWriter) -> dict:
     """Load owned conversation state, PostgreSQL/Redis short-term history, summary & user memories."""
     rt = _get_runtime(config)
-    db = rt.db
-    if db is None:
-        raise RuntimeError("GraphRuntime.db must be supplied before executing chat graph")
+    db = rt.db if rt.db_available else None
 
     writer({"type": "status", "step": "memory", "message": "Restoring conversation context..."})
     t0 = time.perf_counter()
 
-    conv, _ = await resolve_or_create_conversation(
-        db=db,
-        conversation_id=state["conversation_id"],
-        owner_id=state["owner_id"],
-        first_message=state["original_question"],
-        create_if_missing=True,
-    )
+    conv = None
+    ctx: Dict[str, Any] = {"summary": "", "recent_messages": [], "cache_hit": False}
+    long_term_memories: List[Dict[str, Any]] = []
 
-    with trace_span(
-        rt.langfuse_trace,
-        "load_conversation_memory",
-        {"conversation_id": conv.id, "owner_hash": _hash_owner_for_trace(state["owner_id"])},
-    ):
-        ctx = await load_conversation_context(
-            db=db,
+    if db is not None:
+        try:
+            conv, _ = await resolve_or_create_conversation(
+                db=db,
+                conversation_id=state["conversation_id"],
+                owner_id=state["owner_id"],
+                first_message=state["original_question"],
+                create_if_missing=True,
+            )
+
+            with trace_span(
+                rt.langfuse_trace,
+                "load_conversation_memory",
+                {"conversation_id": conv.id, "owner_hash": _hash_owner_for_trace(state["owner_id"])},
+            ):
+                ctx = await load_conversation_context(
+                    db=db,
+                    conversation_id=conv.id,
+                    owner_id=state["owner_id"],
+                    recent_limit=settings.MEMORY_SHORT_TERM_LIMIT,
+                )
+                long_term_memories = await retrieve_long_term_memories_safe(
+                    db=db,
+                    owner_id=state["owner_id"],
+                    query=state["clean_question"],
+                )
+        except Exception as e:
+            if not is_db_connection_error(e):
+                raise
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            rt.db = None
+            rt.db_available = False
+            db = None
+            logger.warning(f"⚠️ DB unavailable in load_context_node ({e}); activating in-memory fallback")
+
+    if db is None:
+        conv, _ = fallback_store.resolve_or_create_conversation(
+            conversation_id=state["conversation_id"],
+            owner_id=state["owner_id"],
+            first_message=state["original_question"],
+            create_if_missing=True,
+        )
+        ctx = fallback_store.load_context(
             conversation_id=conv.id,
             owner_id=state["owner_id"],
             recent_limit=settings.MEMORY_SHORT_TERM_LIMIT,
         )
-        recent_history = list(ctx["recent_messages"])
-        if not recent_history and len(state.get("messages") or []) > 1:
-            recent_history = _hydrate_history_from_checkpoint(state["messages"])
 
-        long_term_memories = await retrieve_long_term_memories_safe(
-            db=db,
-            owner_id=state["owner_id"],
-            query=state["clean_question"],
-        )
+    recent_history = list(ctx.get("recent_messages") or [])
+    if not recent_history and len(state.get("messages") or []) > 1:
+        recent_history = _hydrate_history_from_checkpoint(state["messages"])
 
     mem_ms = int((time.perf_counter() - t0) * 1000)
     return {
@@ -382,7 +423,7 @@ async def contextualize_node(state: ChatGraphState, config: RunnableConfig, writ
 async def route_and_cache_node(state: ChatGraphState, config: RunnableConfig, writer: StreamWriter) -> dict:
     """Classify intent on contextualized query, enforce safety & NbN routing, and check safe cache."""
     rt = _get_runtime(config)
-    db = rt.db
+    db = rt.db if rt.db_available else None
     orig_q = state["original_question"]
     ctx_q = state["contextualized_question"]
     context_dep = bool(state.get("context_dependent", False))
@@ -530,6 +571,13 @@ async def route_and_cache_node(state: ChatGraphState, config: RunnableConfig, wr
                     "cached": False,
                 }
         except Exception as e:
+            if is_db_connection_error(e):
+                try:
+                    await db.rollback()
+                except Exception:
+                    pass
+                rt.db = None
+                rt.db_available = False
             logger.debug(f"FAQ check skipped: {e}")
 
     # 9. Full Hybrid RAG Pipeline
@@ -564,7 +612,7 @@ async def nbn_tool_node(state: ChatGraphState, config: RunnableConfig, writer: S
     from app.services.chatbot_tools import execute_nbn_tool
 
     rt = _get_runtime(config)
-    db = rt.db
+    db = rt.db if rt.db_available else None
     writer({"type": "status", "step": "nbn_portal", "message": "Checking MITS NbN Portal records..."})
 
     # Match existing NbN identity keying cleanly (authenticated student email only)
@@ -665,23 +713,33 @@ async def nbn_tool_node(state: ChatGraphState, config: RunnableConfig, writer: S
     )
 
     context_chunks: List[Dict[str, Any]] = []
-    if state.get("nbn_is_mixed") and db is not None:
-        try:
-            store = get_pgvector_store()
-            emb = None
+    if state.get("nbn_is_mixed"):
+        if db is not None:
             try:
-                emb = await generate_embedding(state["contextualized_question"])
-            except Exception:
+                store = get_pgvector_store()
                 emb = None
-            context_chunks = await store.hybrid_search(
-                db=db,
-                query=state["contextualized_question"],
-                query_embedding=emb,
-                top_k=4,
-                category="noc",
-            )
-        except Exception as e:
-            logger.warning(f"Could not retrieve RAG chunks for mixed NbN query: {e}")
+                try:
+                    emb = await generate_embedding(state["contextualized_question"])
+                except Exception:
+                    emb = None
+                context_chunks = await store.hybrid_search(
+                    db=db,
+                    query=state["contextualized_question"],
+                    query_embedding=emb,
+                    top_k=4,
+                    category="noc",
+                )
+            except Exception as e:
+                if is_db_connection_error(e):
+                    try:
+                        await db.rollback()
+                    except Exception:
+                        pass
+                    rt.db = None
+                    rt.db_available = False
+                logger.warning(f"Could not retrieve RAG chunks for mixed NbN query: {e}")
+        if not context_chunks:
+            context_chunks = search_seed_knowledge(state["contextualized_question"], top_k=4)
 
     tokens: List[str] = []
     async for tok in generate_nbn_response_stream(
@@ -737,15 +795,24 @@ async def retrieve_node(state: ChatGraphState, config: RunnableConfig, writer: S
 
         queries = list(dict.fromkeys([ctx_q, rewritten] + generate_multi_queries_local(rewritten)))[:4]
 
-        # 2. Knowledge Graph expansion
+        # 2. Knowledge Graph expansion (requires PostgreSQL)
         graph_results: List[Dict[str, Any]] = []
-        if settings.GRAPH_RETRIEVAL_ENABLED:
+        active_db = rt.db if rt.db_available else None
+        if settings.GRAPH_RETRIEVAL_ENABLED and active_db is not None:
             try:
-                expanded_terms = await expand_query_with_graph(db, ctx_q)
+                expanded_terms = await expand_query_with_graph(active_db, ctx_q)
                 if expanded_terms:
                     queries.append(f"{ctx_q} {' '.join(expanded_terms[:3])}")
-                graph_results = await retrieve_relationship_context(db, ctx_q, top_k=5)
+                graph_results = await retrieve_relationship_context(active_db, ctx_q, top_k=5)
             except Exception as e:
+                if is_db_connection_error(e):
+                    try:
+                        await active_db.rollback()
+                    except Exception:
+                        pass
+                    rt.db = None
+                    rt.db_available = False
+                    active_db = None
                 logger.debug(f"Knowledge Graph expansion skipped safely: {e}")
 
         # 3. Embeddings batch (with resilient single-embedding fallback)
@@ -760,30 +827,49 @@ async def retrieve_node(state: ChatGraphState, config: RunnableConfig, writer: S
                 except Exception:
                     pass
 
-        # 4. PGVector + BM25 Hybrid Search + RRF merge (continues with keyword/metadata/person if embeddings unavailable)
-        store = get_pgvector_store()
+        # 4. PGVector + BM25 Hybrid Search + RRF merge (continues cleanly via bundled seed corpus if DB unreachable/unseeded)
         all_candidates: List[Dict[str, Any]] = []
         seen_chunk_keys = set()
-        active_queries = queries if embeddings_list else queries[:2]
-        for idx, q_item in enumerate(active_queries):
-            emb = embeddings_list[idx] if idx < len(embeddings_list) else None
-            try:
-                hits = await store.hybrid_search(
-                    db=db,
-                    query=q_item,
-                    query_embedding=emb,
-                    top_k=settings.RETRIEVAL_TOP_K,
-                    graph_results=graph_results if idx == 0 else None,
-                )
-                for h in hits:
-                    key = h.get("chunk_id") or h.get("id") or (h.get("text") or "")[:120]
+        if active_db is not None:
+            store = get_pgvector_store()
+            active_queries = queries if embeddings_list else queries[:2]
+            for idx, q_item in enumerate(active_queries):
+                emb = embeddings_list[idx] if idx < len(embeddings_list) else None
+                try:
+                    hits = await store.hybrid_search(
+                        db=active_db,
+                        query=q_item,
+                        query_embedding=emb,
+                        top_k=settings.RETRIEVAL_TOP_K,
+                        graph_results=graph_results if idx == 0 else None,
+                    )
+                    for h in hits:
+                        key = h.get("chunk_id") or h.get("id") or (h.get("text") or "")[:120]
+                        if key not in seen_chunk_keys:
+                            seen_chunk_keys.add(key)
+                            all_candidates.append(h)
+                except Exception as e:
+                    if is_db_connection_error(e):
+                        try:
+                            await active_db.rollback()
+                        except Exception:
+                            pass
+                        rt.db = None
+                        rt.db_available = False
+                        active_db = None
+                        logger.warning(f"Hybrid search DB failure ({e}); switching to bundled seed knowledge fallback")
+                        break
+                    logger.warning(f"Hybrid search failed for sub-query '{q_item[:50]}': {e}")
+
+        if not all_candidates:
+            for q_item in queries[:2]:
+                for h in search_seed_knowledge(q_item, top_k=settings.RETRIEVAL_TOP_K):
+                    key = h.get("chunk_id") or h.get("id")
                     if key not in seen_chunk_keys:
                         seen_chunk_keys.add(key)
                         all_candidates.append(h)
-            except Exception as e:
-                logger.warning(f"Hybrid search failed for sub-query '{q_item[:50]}': {e}")
 
-        # 5. Cross-Encoder rerank (offloaded to thread pool so CPU PyTorch never blocks event loop)
+        # 5. Rerank (Cross-Encoder locally, lightweight lexical/RRF fallback on low-RAM Render)
         if all_candidates:
             import asyncio
             reranked = await asyncio.to_thread(
@@ -927,7 +1013,7 @@ async def validate_node(state: ChatGraphState, config: RunnableConfig, writer: S
 async def persist_turn_node(state: ChatGraphState, config: RunnableConfig, writer: StreamWriter) -> dict:
     """Persist structured turn messages, cache safe answers, update rolling summary & user memories."""
     rt = _get_runtime(config)
-    db = rt.db
+    db = rt.db if rt.db_available else None
     conv_id = state["conversation_id"]
     owner_id = state["owner_id"]
     answer = state.get("answer") or ""
@@ -935,82 +1021,119 @@ async def persist_turn_node(state: ChatGraphState, config: RunnableConfig, write
     confidence = float(state.get("confidence") or 0.0)
     elapsed_ms = int((time.time() * 1000) - float(state.get("start_time_ms") or (time.time() * 1000)))
 
-    conv, _ = await resolve_or_create_conversation(
-        db=db,
-        conversation_id=conv_id,
-        owner_id=owner_id,
-        first_message=state["original_question"],
-        create_if_missing=True,
-    )
+    saved_ids: Optional[Dict[str, str]] = None
+    summary_res: Dict[str, Any] = {"updated": False}
+    extracted_mems: List[Any] = []
 
-    saved_ids = await persist_turn(
-        db=db,
-        conversation=conv,
-        owner_id=owner_id,
-        question=state["original_question"],
-        answer=answer,
-        intent=intent,
-        model_used=state.get("model_used"),
-        confidence=confidence,
-        citations=state.get("citations") or [],
-        response_time_ms=max(1, elapsed_ms),
-        extra_metadata={
-            "contextualized_question": state.get("contextualized_question"),
-            "context_dependent": bool(state.get("context_dependent", False)),
-            "rewrite_method": state.get("rewrite_method"),
-            "route": state.get("route"),
-        },
-    )
+    if db is not None:
+        try:
+            conv, _ = await resolve_or_create_conversation(
+                db=db,
+                conversation_id=conv_id,
+                owner_id=owner_id,
+                first_message=state["original_question"],
+                create_if_missing=True,
+            )
 
-    # Global semantic cache update strictly ONLY for standalone public university RAG queries
-    if (
-        state.get("route") == "rag"
-        and not state.get("context_dependent")
-        and not state.get("is_personal")
-        and not state.get("cached")
-        and intent not in NON_CACHEABLE_INTENTS
-        and confidence >= 0.45
-        and answer
-    ):
-        await set_cached_response(
-            state["contextualized_question"],
-            {
-                "answer": answer,
-                "intent": intent,
-                "confidence": confidence,
-                "citations": state.get("citations") or [],
-                "model": state.get("model_used"),
-            },
-            context_dependent=bool(state.get("context_dependent", False)),
-            is_personal=bool(state.get("is_personal", False)),
+            saved_ids = await persist_turn(
+                db=db,
+                conversation=conv,
+                owner_id=owner_id,
+                question=state["original_question"],
+                answer=answer,
+                intent=intent,
+                model_used=state.get("model_used"),
+                confidence=confidence,
+                citations=state.get("citations") or [],
+                response_time_ms=max(1, elapsed_ms),
+                extra_metadata={
+                    "contextualized_question": state.get("contextualized_question"),
+                    "context_dependent": bool(state.get("context_dependent", False)),
+                    "rewrite_method": state.get("rewrite_method"),
+                    "route": state.get("route"),
+                },
+            )
+
+            # Global semantic cache update strictly ONLY for standalone public university RAG queries
+            if (
+                state.get("route") == "rag"
+                and not state.get("context_dependent")
+                and not state.get("is_personal")
+                and not state.get("cached")
+                and intent not in NON_CACHEABLE_INTENTS
+                and confidence >= 0.45
+                and answer
+            ):
+                await set_cached_response(
+                    state["contextualized_question"],
+                    {
+                        "answer": answer,
+                        "intent": intent,
+                        "confidence": confidence,
+                        "citations": state.get("citations") or [],
+                        "model": state.get("model_used"),
+                    },
+                    context_dependent=bool(state.get("context_dependent", False)),
+                    is_personal=bool(state.get("is_personal", False)),
+                    intent=intent,
+                    cache_key_query=state["contextualized_question"],
+                )
+
+            # Layer 2: Incremental rolling summary check
+            summary_res = await maybe_update_summary(db=db, conversation_id=conv.id, owner_id=owner_id)
+
+            # Layer 3: Personal long-term memory extraction
+            extracted_mems = await extract_and_store_long_term_memories(
+                db=db,
+                owner_id=owner_id,
+                conversation_id=conv.id,
+                question=state["original_question"],
+                answer=answer,
+            )
+
+            # Commit BEFORE emitting SSE meta/done so subsequent HTTP/refresh reads immediately see persisted state
+            if rt.owns_db_session or rt.auto_commit:
+                await db.commit()
+            else:
+                await db.flush()
+            conv_id = conv.id
+        except Exception as e:
+            if not is_db_connection_error(e):
+                raise
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            rt.db = None
+            rt.db_available = False
+            saved_ids = None
+            logger.warning(f"⚠️ DB unavailable during persist_turn_node ({e}); persisting in fallback store")
+
+    if saved_ids is None:
+        saved_ids = fallback_store.persist_turn(
+            conversation_id=conv_id,
+            owner_id=owner_id,
+            question=state["original_question"],
+            answer=answer,
             intent=intent,
-            cache_key_query=state["contextualized_question"],
+            model_used=state.get("model_used"),
+            confidence=confidence,
+            citations=state.get("citations") or [],
+            extra_metadata={
+                "contextualized_question": state.get("contextualized_question"),
+                "context_dependent": bool(state.get("context_dependent", False)),
+                "rewrite_method": state.get("rewrite_method"),
+                "route": state.get("route"),
+                "fallback": True,
+            },
         )
-
-    # Layer 2: Incremental rolling summary check
-    summary_res = await maybe_update_summary(db=db, conversation_id=conv.id, owner_id=owner_id)
-
-    # Layer 3: Personal long-term memory extraction
-    extracted_mems = await extract_and_store_long_term_memories(
-        db=db,
-        owner_id=owner_id,
-        conversation_id=conv.id,
-        question=state["original_question"],
-        answer=answer,
-    )
-
-    # Commit BEFORE emitting SSE meta/done so subsequent HTTP/refresh reads immediately see persisted state
-    if rt.owns_db_session or rt.auto_commit:
-        await db.commit()
-    else:
-        await db.flush()
 
     writer(
         {
             "type": "meta",
             "chat_id": saved_ids["chat_history_id"],
-            "session_id": conv.id,
-            "conversation_id": conv.id,
+            "session_id": conv_id,
+            "conversation_id": conv_id,
             "guest_token": rt.guest_token,
             "intent": intent,
             "confidence": confidence,
@@ -1150,11 +1273,12 @@ async def run_chat_pipeline(
     langfuse_trace: Any = None,
     greeting_resolver: Optional[Callable[[str], Optional[str]]] = None,
     guest_token: Optional[str] = None,
+    db_available: bool = True,
 ) -> Dict[str, Any]:
     """Execute the full persistent LangGraph workflow non-streaming and return final state dict."""
     graph = await ensure_compiled_graph()
-    owns_session = db is None
-    if db is None:
+    owns_session = db is None and db_available
+    if db is None and db_available:
         async with async_session() as session:
             return await run_chat_pipeline(
                 question=question,
@@ -1169,15 +1293,17 @@ async def run_chat_pipeline(
                 langfuse_trace=langfuse_trace,
                 greeting_resolver=greeting_resolver,
                 guest_token=guest_token,
+                db_available=True,
             )
 
     runtime = GraphRuntime(
-        db=db,
+        db=db if db_available else None,
         langfuse_trace=langfuse_trace,
         greeting_resolver=greeting_resolver,
         stream_tokens=False,
         guest_token=guest_token,
         owns_db_session=owns_session,
+        db_available=db_available,
     )
     input_state = _build_initial_state(
         question=question,
@@ -1203,7 +1329,7 @@ async def stream_chat_pipeline(
     question: str,
     conversation_id: str,
     owner_id: str,
-    db: AsyncSession,
+    db: Optional[AsyncSession],
     student_email: Optional[str] = None,
     student_name: Optional[str] = None,
     is_authenticated: bool = False,
@@ -1212,16 +1338,18 @@ async def stream_chat_pipeline(
     langfuse_trace: Any = None,
     greeting_resolver: Optional[Callable[[str], Optional[str]]] = None,
     guest_token: Optional[str] = None,
+    db_available: bool = True,
 ):
     """Execute the exact same persistent LangGraph workflow while streaming SSE custom events."""
     graph = await ensure_compiled_graph()
     runtime = GraphRuntime(
-        db=db,
+        db=db if db_available else None,
         langfuse_trace=langfuse_trace,
         greeting_resolver=greeting_resolver,
         stream_tokens=True,
         guest_token=guest_token,
         owns_db_session=False,
+        db_available=db_available,
     )
     input_state = _build_initial_state(
         question=question,

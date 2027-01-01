@@ -60,13 +60,16 @@ async def _background_warmup() -> None:
     except Exception as e:
         logger.info(f"ℹ️ Redis unavailable ({e}) — PostgreSQL/in-memory fallback active")
 
-    # Pre-load reranker model off the async event loop
-    try:
-        from app.services.reranker import get_reranker
-        await asyncio.to_thread(get_reranker)
-        logger.info("✅ Reranker model loaded (ms-marco-MiniLM-L-6-v2)")
-    except Exception as e:
-        logger.warning(f"⚠️ Reranker model failed to load: {e}")
+    # Pre-load reranker model only when cross-encoder is active (skip on low-RAM Render 512MB tier)
+    if settings.cross_encoder_active:
+        try:
+            from app.services.reranker import get_reranker
+            await asyncio.to_thread(get_reranker)
+            logger.info("✅ Reranker model loaded (ms-marco-MiniLM-L-6-v2)")
+        except Exception as e:
+            logger.warning(f"⚠️ Reranker model failed to load: {e}")
+    else:
+        logger.info("ℹ️ Cross-encoder reranker disabled (lightweight lexical/RRF reranker active)")
 
     try:
         from app.services.observability import observability
@@ -88,7 +91,11 @@ async def _background_warmup() -> None:
         else:
             logger.info("ℹ️ Golden knowledge already present — skipping seed")
     except Exception as e:
-        logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
+        from app.services.fallback_store import is_db_connection_error
+        if is_db_connection_error(e):
+            logger.warning(f"⚠️ Golden knowledge DB seed skipped (database unreachable: {e}); bundled fallback active")
+        else:
+            logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
 
     logger.info("✅ Background warm-up complete.")
 
@@ -280,22 +287,24 @@ async def add_timing_header(request: Request, call_next):
 # ── Global exception handler ────────────────────────────
 @app.exception_handler(Exception)
 async def global_exception_handler(request: Request, exc: Exception):
+    import re
     logger.error(f"Unhandled error: {exc}", exc_info=True)
     response = JSONResponse(
         status_code=500,
         content={"detail": "An internal error occurred. Please try again."},
     )
     origin = request.headers.get("origin")
-    allowed_origins = [
-        "https://chatbot.mitsgwalior.in",
-        "http://localhost:3000",
-        "http://localhost:3100",
-        "http://localhost:5173",
-    ]
-    if origin in allowed_origins:
+    origin_allowed = bool(
+        origin
+        and (
+            origin in _cors_origins
+            or (_cors_regex and re.fullmatch(_cors_regex, origin))
+        )
+    )
+    if origin_allowed and origin:
         response.headers["Access-Control-Allow-Origin"] = origin
         response.headers["Access-Control-Allow-Credentials"] = "true"
-        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, Accept"
+        response.headers["Access-Control-Allow-Headers"] = "Authorization, Content-Type, Accept, X-Guest-Token"
         response.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
     return response
 

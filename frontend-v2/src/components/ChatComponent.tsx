@@ -321,7 +321,14 @@ export function ChatComponent() {
         setIsBackendSynced(true);
 
         const targetId = getStoredActiveConversationId();
-        if (targetId) {
+        const hasCredential =
+          typeof window !== "undefined" &&
+          Boolean(
+            localStorage.getItem("mits_student_token") ||
+              localStorage.getItem("mits_guest_token")
+          );
+        const listedMatch = (listRes.conversations || []).some((c) => c.id === targetId);
+        if (targetId && (listedMatch || hasCredential)) {
           try {
             const detail = await fetchConversationDetail(targetId);
             if (cancelled) return;
@@ -341,6 +348,7 @@ export function ChatComponent() {
             }
           }
         } else {
+          if (targetId) setStoredActiveConversationId(null);
           const fresh = generateUUID();
           setSessionId(fresh);
           activeSessionIdRef.current = fresh;
@@ -685,7 +693,7 @@ export function ChatComponent() {
       const fallbackId = generateUUID();
       setSessionId(fallbackId);
       activeSessionIdRef.current = fallbackId;
-      setStoredActiveConversationId(fallbackId);
+      setStoredActiveConversationId(null);
       setIsBackendSynced(false);
     }
   };
@@ -808,7 +816,6 @@ export function ChatComponent() {
       setSessionId(resolvedSessionId);
       activeSessionIdRef.current = resolvedSessionId;
     }
-    setStoredActiveConversationId(resolvedSessionId);
 
     const userMsg: Message = { id: generateUUID(), role: "user", content: text };
     setMessages((p) => [...p, userMsg]);
@@ -842,13 +849,14 @@ export function ChatComponent() {
         resolvedSessionId = headerConvId;
         setSessionId(headerConvId);
         activeSessionIdRef.current = headerConvId;
-        setStoredActiveConversationId(headerConvId);
       }
 
       if (!res.ok) {
         const errPayload = await res.json().catch(() => ({}));
         throw new Error(errPayload.detail || `Request failed (${res.status})`);
       }
+
+      setStoredActiveConversationId(headerConvId || resolvedSessionId);
 
       if (!res.body) throw new Error("No body");
       const reader = res.body.getReader();

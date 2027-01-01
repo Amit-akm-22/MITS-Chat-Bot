@@ -147,7 +147,7 @@ async def _resolve_owner_identity(
         emails.append(chatbot_user_id.strip().lower())
 
     account = None
-    if chatbot_user_id:
+    if chatbot_user_id and db is not None:
         res = await db.execute(
             select(LinkedNbnAccount).where(
                 LinkedNbnAccount.chatbot_user_id == chatbot_user_id,
@@ -262,6 +262,12 @@ async def execute_nbn_tool(
             f"requested target={target}"
         )
         return _access_denied_response(target)
+
+    if db is None:
+        return {
+            "success": False,
+            "error": "Database connection is currently unavailable to retrieve linked MITS NbN Portal credentials.",
+        }
 
     try:
         if tool_name == "get_no_dues_status":

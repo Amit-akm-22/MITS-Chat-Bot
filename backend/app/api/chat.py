@@ -38,6 +38,7 @@ from app.models.database import (
     get_db,
 )
 from app.services.rag_pipeline import process_chat
+from app.services.fallback_store import fallback_store, is_db_connection_error
 from app.services.graph import get_graph_checkpointer, stream_chat_pipeline
 from app.services.memory import (
     ConversationAccessError,
@@ -453,16 +454,33 @@ async def create_conversation_endpoint(
     """Create a new persistent conversation owned by the authenticated user or verified guest."""
     actor, new_guest_token = _resolve_actor_with_guest_fallback(req)
     title = (body.title if body and body.title else "New Conversation").strip() or "New Conversation"
-    conv = Conversation(
-        id=str(uuid.uuid4()),
-        user_id=actor["owner_id"],
-        title=title[:255],
-        message_count=0,
-        summary_token_count=0,
-    )
-    db.add(conv)
-    await db.flush()
-    await db.refresh(conv)
+    try:
+        conv = Conversation(
+            id=str(uuid.uuid4()),
+            user_id=actor["owner_id"],
+            title=title[:255],
+            message_count=0,
+            summary_token_count=0,
+        )
+        db.add(conv)
+        await db.flush()
+        await db.refresh(conv)
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"PostgreSQL unavailable on create_conversation ({e}); using fallback store")
+        conv, _ = fallback_store.resolve_or_create_conversation(
+            conversation_id=None,
+            owner_id=actor["owner_id"],
+            first_message=title,
+            create_if_missing=True,
+        )
+        conv.title = title[:255]
+
     _attach_guest_credentials(resp, new_guest_token, conv.id, req=req)
     return ConversationDetailResponse(
         conversation=_serialize_conversation_summary(conv),
@@ -483,7 +501,18 @@ async def list_conversations_endpoint(
     actor = get_actor_identity_from_request(req)
     if not actor["owner_id"]:
         return ConversationListResponse(conversations=[], total=0)
-    convs, total = await list_conversations(db, actor["owner_id"], limit=limit, offset=offset)
+    try:
+        convs, total = await list_conversations(db, actor["owner_id"], limit=limit, offset=offset)
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        logger.warning(f"PostgreSQL unavailable on list_conversations ({e}); using fallback store")
+        convs, total = fallback_store.list_conversations(actor["owner_id"], limit=limit, offset=offset)
+
     return ConversationListResponse(
         conversations=[_serialize_conversation_summary(c) for c in convs],
         total=total,
@@ -503,9 +532,28 @@ async def get_conversation_endpoint(
     try:
         conv, msgs = await get_conversation_detail(db, conversation_id, actor["owner_id"])
     except ConversationNotFoundError:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        # Also check fallback store in case conversation was created while DB was down
+        try:
+            conv, msgs = fallback_store.get_conversation_detail(conversation_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            conv, msgs = fallback_store.get_conversation_detail(conversation_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
 
     return ConversationDetailResponse(
         conversation=_serialize_conversation_summary(conv),
@@ -541,9 +589,29 @@ async def rename_conversation_endpoint(
         await db.refresh(conv)
         return _serialize_conversation_summary(conv)
     except ConversationNotFoundError:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        try:
+            conv = fallback_store.rename_conversation(conversation_id, actor["owner_id"], body.title)
+            return _serialize_conversation_summary(conv)
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            conv = fallback_store.rename_conversation(conversation_id, actor["owner_id"], body.title)
+            return _serialize_conversation_summary(conv)
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
 
 
 @router.delete("/conversations/{conversation_id}")
@@ -560,9 +628,27 @@ async def delete_conversation_endpoint(
     try:
         await delete_conversation(db, conversation_id, actor["owner_id"], checkpointer=checkpointer)
     except ConversationNotFoundError:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        try:
+            fallback_store.delete_conversation(conversation_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            fallback_store.delete_conversation(conversation_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
     return {"status": "deleted", "conversation_id": conversation_id}
 
 
@@ -637,6 +723,7 @@ async def delete_memory_endpoint(
 
 
 @router.post("/", response_model=ChatResponse)
+@router.post("", response_model=ChatResponse, include_in_schema=False)
 async def chat(
     request: ChatRequest,
     req: Request,
@@ -652,6 +739,7 @@ async def chat(
 
     actor, new_guest_token = _resolve_actor_with_guest_fallback(req)
     requested_conv_id = request.conversation_id or request.session_id
+    db_available = True
     try:
         conv, _ = await resolve_or_create_conversation(
             db=db,
@@ -664,11 +752,31 @@ async def chat(
         raise HTTPException(status_code=404, detail="Conversation not found")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        db_available = False
+        logger.warning(f"PostgreSQL unavailable on POST /api/chat ({e}); using fallback store")
+        try:
+            conv, _ = fallback_store.resolve_or_create_conversation(
+                conversation_id=requested_conv_id,
+                owner_id=actor["owner_id"],
+                first_message=request.question,
+                create_if_missing=True,
+            )
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
 
     response_payload = await process_chat(
         question=request.question,
         session_id=conv.id,
-        db=db,
+        db=db if db_available else None,
         debug=request.debug,
         student_email=actor["email"],
         student_name=actor["name"],
@@ -676,6 +784,7 @@ async def chat(
         is_authenticated=actor["is_authenticated"],
         greeting_resolver=get_generic_response,
         guest_token=new_guest_token,
+        db_available=db_available,
     )
     _attach_guest_credentials(resp, new_guest_token, conv.id, req=req)
     return response_payload
@@ -696,6 +805,7 @@ async def chat_stream(
 
     actor, new_guest_token = _resolve_actor_with_guest_fallback(req)
     requested_conv_id = request.conversation_id or request.session_id
+    db_available = True
     try:
         conv, _ = await resolve_or_create_conversation(
             db=db,
@@ -709,6 +819,26 @@ async def chat_stream(
         raise HTTPException(status_code=404, detail="Conversation not found")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        db_available = False
+        logger.warning(f"PostgreSQL unavailable on POST /api/chat/stream ({e}); using fallback store")
+        try:
+            conv, _ = fallback_store.resolve_or_create_conversation(
+                conversation_id=requested_conv_id,
+                owner_id=actor["owner_id"],
+                first_message=request.question,
+                create_if_missing=True,
+            )
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
 
     conv_id = conv.id
     owner_id = actor["owner_id"]
@@ -716,49 +846,63 @@ async def chat_stream(
     student_name = actor["name"]
     is_authenticated = actor["is_authenticated"]
 
-    async def event_generator():
+    async def _run_stream(stream_db: Optional[AsyncSession], trace: Any, db_ok: bool):
         sent_done = False
-        async with async_session() as stream_db:
-            with trace_stream(
-                name="chat-stream",
-                session_id=conv_id,
-                user_input={"question": request.question, "conversation_id": conv_id},
-            ) as trace:
+        try:
+            async for evt in stream_chat_pipeline(
+                question=request.question,
+                conversation_id=conv_id,
+                owner_id=owner_id,
+                db=stream_db,
+                student_email=student_email,
+                student_name=student_name,
+                is_authenticated=is_authenticated,
+                debug=request.debug,
+                langfuse_trace=trace,
+                greeting_resolver=get_generic_response,
+                guest_token=new_guest_token,
+                db_available=db_ok,
+            ):
+                evt_type = evt.get("type")
+                if evt_type == "token":
+                    tok = evt.get("content", "")
+                    if tok:
+                        yield f"data: {tok.replace(chr(10), chr(92) + 'n')}\n\n"
+                elif evt_type == "meta":
+                    yield f"data: {json.dumps(evt)}\n\n"
+                elif evt_type == "done":
+                    sent_done = True
+                    yield "data: [DONE]\n\n"
+            if stream_db is not None and db_ok:
+                await stream_db.commit()
+        except Exception as e:
+            if stream_db is not None:
                 try:
-                    async for evt in stream_chat_pipeline(
-                        question=request.question,
-                        conversation_id=conv_id,
-                        owner_id=owner_id,
-                        db=stream_db,
-                        student_email=student_email,
-                        student_name=student_name,
-                        is_authenticated=is_authenticated,
-                        debug=request.debug,
-                        langfuse_trace=trace,
-                        greeting_resolver=get_generic_response,
-                        guest_token=new_guest_token,
-                    ):
-                        evt_type = evt.get("type")
-                        if evt_type == "token":
-                            tok = evt.get("content", "")
-                            if tok:
-                                yield f"data: {tok.replace(chr(10), chr(92) + 'n')}\n\n"
-                        elif evt_type == "meta":
-                            yield f"data: {json.dumps(evt)}\n\n"
-                        elif evt_type == "done":
-                            sent_done = True
-                            yield "data: [DONE]\n\n"
-                    await stream_db.commit()
-                except Exception as e:
                     await stream_db.rollback()
-                    logger.error(f"Streaming LangGraph execution failed: {e}", exc_info=True)
-                    yield f"data: {json.dumps({'type': 'error', 'message': 'An error occurred generating your response.'})}\n\n"
-                    if not sent_done:
-                        yield "data: [DONE]\n\n"
-                    return
+                except Exception:
+                    pass
+            logger.error(f"Streaming LangGraph execution failed: {e}", exc_info=True)
+            yield f"data: {json.dumps({'type': 'error', 'message': 'An error occurred generating your response.'})}\n\n"
+            if not sent_done:
+                yield "data: [DONE]\n\n"
+            return
 
         if not sent_done:
             yield "data: [DONE]\n\n"
+
+    async def event_generator():
+        with trace_stream(
+            name="chat-stream",
+            session_id=conv_id,
+            user_input={"question": request.question, "conversation_id": conv_id},
+        ) as trace:
+            if db_available:
+                async with async_session() as stream_db:
+                    async for chunk in _run_stream(stream_db, trace, True):
+                        yield chunk
+            else:
+                async for chunk in _run_stream(None, trace, False):
+                    yield chunk
 
     stream_resp = StreamingResponse(
         event_generator(),
@@ -970,9 +1114,27 @@ async def get_session_history(
     try:
         conv, msgs = await get_conversation_detail(db, session_id, actor["owner_id"])
     except ConversationNotFoundError:
-        raise HTTPException(status_code=404, detail="Conversation not found")
+        try:
+            conv, msgs = fallback_store.get_conversation_detail(session_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
     except ConversationAccessError:
         raise HTTPException(status_code=403, detail="You do not have access to this conversation")
+    except Exception as e:
+        if not is_db_connection_error(e):
+            raise
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        try:
+            conv, msgs = fallback_store.get_conversation_detail(session_id, actor["owner_id"])
+        except ConversationNotFoundError:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        except ConversationAccessError:
+            raise HTTPException(status_code=403, detail="You do not have access to this conversation")
 
     pairs = []
     pending_q = None

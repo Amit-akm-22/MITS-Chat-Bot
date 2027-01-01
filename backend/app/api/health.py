@@ -22,6 +22,7 @@ START_TIME = time.time()
 
 
 @router.get("/", response_model=HealthResponse)
+@router.get("", response_model=HealthResponse, include_in_schema=False)
 async def check_health(db: AsyncSession = Depends(get_db)):
     """Comprehensive system health check."""
     status_dict = {
@@ -36,23 +37,36 @@ async def check_health(db: AsyncSession = Depends(get_db)):
     }
 
     # 1. Database Check
+    db_ok = False
     try:
         await db.execute(text("SELECT 1"))
         status_dict["database"] = "ok"
+        db_ok = True
     except Exception as e:
-        status_dict["database"] = f"error: {e}"
+        try:
+            await db.rollback()
+        except Exception:
+            pass
+        status_dict["database"] = f"error: {e} (in-memory fallback active)"
         status_dict["status"] = "degraded"
 
     # 2. pgvector Check
-    try:
-        res = await db.execute(text("SELECT extname FROM pg_extension WHERE extname = 'vector'"))
-        if res.scalar():
-            status_dict["pgvector"] = "ok"
-        else:
-            status_dict["pgvector"] = "missing extension"
-            status_dict["status"] = "degraded"
-    except Exception:
-        status_dict["pgvector"] = "error"
+    if db_ok:
+        try:
+            res = await db.execute(text("SELECT extname FROM pg_extension WHERE extname = 'vector'"))
+            if res.scalar():
+                status_dict["pgvector"] = "ok"
+            else:
+                status_dict["pgvector"] = "missing extension"
+                status_dict["status"] = "degraded"
+        except Exception:
+            try:
+                await db.rollback()
+            except Exception:
+                pass
+            status_dict["pgvector"] = "error"
+    else:
+        status_dict["pgvector"] = "unavailable (seed fallback active)"
 
     # 3. Redis Check (optional optimization layer; PG remains authoritative)
     try:

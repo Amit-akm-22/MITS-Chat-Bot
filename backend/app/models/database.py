@@ -18,22 +18,66 @@ from app.config import get_settings
 
 settings = get_settings()
 
-def _get_async_database_url(url: str) -> str:
-    """Ensure DATABASE_URL uses the asyncpg driver required by SQLAlchemy async engine."""
-    if url.startswith("postgres://"):
-        return url.replace("postgres://", "postgresql+asyncpg://", 1)
-    if url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
-        return url.replace("postgresql://", "postgresql+asyncpg://", 1)
-    return url
+def _build_async_engine_config(raw_url: str) -> tuple[str, dict]:
+    """Normalize DATABASE_URL for asyncpg and translate sslmode/channel_binding into connect_args."""
+    from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-db_url = _get_async_database_url(settings.DATABASE_URL)
+    url = (raw_url or "").strip()
+    if url.startswith("postgres://"):
+        url = url.replace("postgres://", "postgresql+asyncpg://", 1)
+    elif url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
+        url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
+
+    connect_args: dict = {"timeout": 10}
+    try:
+        parts = urlsplit(url)
+        host = (parts.hostname or "").lower()
+        params = parse_qsl(parts.query, keep_blank_values=True)
+        filtered: list[tuple[str, str]] = []
+        sslmode_val = ""
+        ssl_val = ""
+        for k, v in params:
+            lk = k.lower()
+            if lk == "sslmode":
+                sslmode_val = v.lower()
+            elif lk == "ssl":
+                ssl_val = v.lower()
+            elif lk == "channel_binding":
+                continue
+            else:
+                filtered.append((k, v))
+
+        needs_ssl = False
+        if sslmode_val == "disable" or ssl_val in {"false", "disable", "0", "off"}:
+            needs_ssl = False
+        elif sslmode_val in {"require", "verify-ca", "verify-full", "prefer", "allow"} or ssl_val in {"true", "require", "1", "on"}:
+            needs_ssl = True
+        elif any(
+            host.endswith(suffix)
+            for suffix in (".render.com", ".neon.tech", ".supabase.co", ".supabase.com")
+        ):
+            needs_ssl = True
+
+        if needs_ssl:
+            connect_args["ssl"] = "require"
+
+        clean_url = urlunsplit(
+            (parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment)
+        )
+        return clean_url, connect_args
+    except Exception:
+        return url, connect_args
+
+
+db_url, _db_connect_args = _build_async_engine_config(settings.DATABASE_URL)
 
 engine = create_async_engine(
     db_url,
     echo=settings.DEBUG,
-    pool_size=10,
+    pool_size=5,
     max_overflow=5,
     pool_pre_ping=True,
+    connect_args=_db_connect_args,
 )
 
 async_session = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
@@ -564,18 +608,35 @@ class RagasEvalItem(Base):
 # ── Database Lifecycle ───────────────────────────────────
 
 async def init_db():
-    """Create all tables and enable pgvector extension."""
+    """Create all tables and enable pgvector/pg_trgm extensions when supported."""
     async with engine.begin() as conn:
-        # Enable PostgreSQL extensions
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS vector"))
-        await conn.execute(text("CREATE EXTENSION IF NOT EXISTS pg_trgm"))
-        # Create all tables
-        await conn.run_sync(Base.metadata.create_all)
-        # Ensure HNSW vector index on user_memories exists
-        await conn.execute(text(
-            "CREATE INDEX IF NOT EXISTS ix_user_memories_embedding_hnsw "
-            "ON user_memories USING hnsw (embedding vector_cosine_ops)"
-        ))
+        for ext in ("vector", "pg_trgm"):
+            try:
+                async with conn.begin_nested():
+                    await conn.execute(text(f"CREATE EXTENSION IF NOT EXISTS {ext}"))
+            except Exception:
+                pass
+
+        vec_res = await conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'vector'"))
+        has_vector = bool(vec_res.scalar())
+
+        if has_vector:
+            await conn.run_sync(Base.metadata.create_all)
+            try:
+                async with conn.begin_nested():
+                    await conn.execute(text(
+                        "CREATE INDEX IF NOT EXISTS ix_user_memories_embedding_hnsw "
+                        "ON user_memories USING hnsw (embedding vector_cosine_ops)"
+                    ))
+            except Exception:
+                pass
+        else:
+            # Plain PostgreSQL without pgvector: still create conversation, auth & analytics tables
+            non_vector_tables = [
+                t for t in Base.metadata.sorted_tables
+                if not any(col.type.__class__.__name__.lower() == "vector" for col in t.columns)
+            ]
+            await conn.run_sync(lambda sync_conn: Base.metadata.create_all(sync_conn, tables=non_vector_tables))
 
 
 async def get_db() -> AsyncSession:
@@ -585,7 +646,13 @@ async def get_db() -> AsyncSession:
             yield session
             await session.commit()
         except Exception:
-            await session.rollback()
+            try:
+                await session.rollback()
+            except Exception:
+                pass
             raise
         finally:
-            await session.close()
+            try:
+                await session.close()
+            except Exception:
+                pass

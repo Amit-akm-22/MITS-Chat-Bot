@@ -84,6 +84,8 @@ class Settings(BaseSettings):
     RERANK_TOP_K: int = 8           # Final top-K after reranking
     SIMILARITY_THRESHOLD: float = 0.35
     CONFIDENCE_THRESHOLD: float = 0.5  # Below this → add disclaimer
+    RERANKER_ENABLED: bool = True
+    ENABLE_CROSS_ENCODER_ON_RENDER: bool = False
 
     # ── Knowledge Graph ──────────────────────────────────
     GRAPH_RETRIEVAL_ENABLED: bool = True       # fold graph signal into retrieval
@@ -162,14 +164,40 @@ class Settings(BaseSettings):
     CHECKPOINTER_POOL_MAX_SIZE: int = 12
 
     @property
+    def cross_encoder_active(self) -> bool:
+        """Disable heavy PyTorch CrossEncoder on low-RAM Render containers unless explicitly enabled."""
+        if not self.RERANKER_ENABLED:
+            return False
+        if os.getenv("RENDER", "").lower() == "true" and not self.ENABLE_CROSS_ENCODER_ON_RENDER:
+            return False
+        return True
+
+    @property
     def postgres_psycopg_dsn(self) -> str:
         """Return standard postgresql:// DSN compatible with psycopg / AsyncPostgresSaver."""
+        from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+
         url = self.DATABASE_URL
         if url.startswith("postgresql+asyncpg://"):
-            return url.replace("postgresql+asyncpg://", "postgresql://", 1)
-        if url.startswith("postgres://"):
-            return url.replace("postgres://", "postgresql://", 1)
-        return url
+            url = url.replace("postgresql+asyncpg://", "postgresql://", 1)
+        elif url.startswith("postgres://"):
+            url = url.replace("postgres://", "postgresql://", 1)
+
+        try:
+            parts = urlsplit(url)
+            host = (parts.hostname or "").lower()
+            query = dict(parse_qsl(parts.query, keep_blank_values=True))
+            query.setdefault("connect_timeout", "8")
+            if "sslmode" not in query and any(
+                host.endswith(suffix)
+                for suffix in (".render.com", ".neon.tech", ".supabase.co", ".supabase.com")
+            ):
+                query["sslmode"] = "require"
+            return urlunsplit(
+                (parts.scheme, parts.netloc, parts.path, urlencode(query), parts.fragment)
+            )
+        except Exception:
+            return url
 
     class Config:
         env_file = ".env"

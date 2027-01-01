@@ -10,24 +10,37 @@ Golden Knowledge chunks win ANY tie-break — by design.
 
 import logging
 import math
-from typing import Dict, List, Optional
-from sentence_transformers import CrossEncoder
+import re
+from typing import Any, Dict, List, Optional
+
+from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+settings = get_settings()
 
-_reranker: Optional[CrossEncoder] = None
+_reranker: Optional[Any] = None
+_reranker_unavailable: bool = False
 
 
-def get_reranker() -> CrossEncoder:
-    """Lazy-load and cache the reranker model singleton."""
-    global _reranker
+def get_reranker() -> Optional[Any]:
+    """Lazy-load and cache the cross-encoder singleton only when memory budget permits."""
+    global _reranker, _reranker_unavailable
+    if not settings.cross_encoder_active or _reranker_unavailable:
+        return None
     if _reranker is None:
-        logger.info("Loading reranker model: cross-encoder/ms-marco-MiniLM-L-6-v2")
-        _reranker = CrossEncoder(
-            "cross-encoder/ms-marco-MiniLM-L-6-v2",
-            max_length=512,
-        )
-        logger.info("Reranker model loaded")
+        try:
+            from sentence_transformers import CrossEncoder
+
+            logger.info("Loading reranker model: cross-encoder/ms-marco-MiniLM-L-6-v2")
+            _reranker = CrossEncoder(
+                "cross-encoder/ms-marco-MiniLM-L-6-v2",
+                max_length=512,
+            )
+            logger.info("Reranker model loaded")
+        except Exception as e:
+            _reranker_unavailable = True
+            logger.warning(f"CrossEncoder unavailable (using lightweight lexical/RRF fallback): {e}")
+            return None
     return _reranker
 
 
@@ -94,11 +107,30 @@ def rerank(
 
     model = get_reranker()
 
-    # Build query-document pairs — expand context window up to 1500 chars so person names aren't cut off
-    pairs = [(question, c.get(score_key, "")[:1500]) for c in candidates]
+    if model is not None:
+        try:
+            # Build query-document pairs — expand context window up to 1500 chars so person names aren't cut off
+            pairs = [(question, c.get(score_key, "")[:1500]) for c in candidates]
+            raw_scores = model.predict(pairs)
+        except Exception as e:
+            logger.warning(f"CrossEncoder inference failed, using lexical fallback: {e}")
+            raw_scores = None
+    else:
+        raw_scores = None
 
-    # Score all pairs — raw logits from cross-encoder
-    raw_scores = model.predict(pairs)
+    if raw_scores is None:
+        # Pure-Python low-memory lexical + RRF + trust reranker (Render 512MB safe)
+        q_tokens = set(re.findall(r"[a-z0-9]{2,}", (question or "").lower()))
+        q_lower = (question or "").lower().strip()
+        raw_scores = []
+        for c in candidates:
+            doc_text = (c.get(score_key, "") or "")[:1800].lower()
+            doc_tokens = set(re.findall(r"[a-z0-9]{2,}", doc_text))
+            overlap = (len(q_tokens & doc_tokens) / max(1, len(q_tokens))) if q_tokens else 0.0
+            exact_bonus = 1.5 if q_lower and q_lower in doc_text else 0.0
+            base_rrf = min(3.0, float(c.get("rrf_score") or c.get("score") or 0.0) * 6.0)
+            pseudo_logit = -2.0 + overlap * 4.5 + exact_bonus + base_rrf
+            raw_scores.append(pseudo_logit)
 
     # Attach scores with trust multiplier
     scored = []

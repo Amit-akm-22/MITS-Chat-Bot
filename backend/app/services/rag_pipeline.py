@@ -15,8 +15,13 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import async_session
 from app.models.schemas import ChatResponse, Citation
+from app.services.fallback_store import fallback_store, is_db_connection_error
 from app.services.graph import run_chat_pipeline
-from app.services.memory import resolve_or_create_conversation
+from app.services.memory import (
+    ConversationAccessError,
+    ConversationNotFoundError,
+    resolve_or_create_conversation,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -34,9 +39,10 @@ async def process_chat(
     greeting_resolver: Optional[Callable[[str], Optional[str]]] = None,
     guest_token: Optional[str] = None,
     langfuse_trace: Any = None,
+    db_available: bool = True,
 ) -> ChatResponse:
     """Process a chat question end-to-end through the unified LangGraph persistent StateGraph."""
-    if db is None:
+    if db is None and db_available:
         async with async_session() as own_db:
             return await process_chat(
                 question=question,
@@ -51,25 +57,50 @@ async def process_chat(
                 greeting_resolver=greeting_resolver,
                 guest_token=guest_token,
                 langfuse_trace=langfuse_trace,
+                db_available=True,
             )
     start_ms = time.time() * 1000.0
     resolved_owner = owner_id or (
         f"user:{student_email.strip().lower()}" if student_email else f"guest:{session_id or uuid.uuid4()}"
     )
 
-    conv, _ = await resolve_or_create_conversation(
-        db=db,
-        conversation_id=session_id,
-        owner_id=resolved_owner,
-        first_message=question,
-        create_if_missing=True,
-    )
+    conv = None
+    active_db = db if db_available else None
+    if active_db is not None:
+        try:
+            conv, _ = await resolve_or_create_conversation(
+                db=active_db,
+                conversation_id=session_id,
+                owner_id=resolved_owner,
+                first_message=question,
+                create_if_missing=True,
+            )
+        except (ConversationAccessError, ConversationNotFoundError):
+            raise
+        except Exception as e:
+            if not is_db_connection_error(e):
+                raise
+            try:
+                await active_db.rollback()
+            except Exception:
+                pass
+            db_available = False
+            active_db = None
+            logger.warning(f"DB unavailable in process_chat ({e}); using fallback store")
+
+    if conv is None:
+        conv, _ = fallback_store.resolve_or_create_conversation(
+            conversation_id=session_id,
+            owner_id=resolved_owner,
+            first_message=question,
+            create_if_missing=True,
+        )
 
     final_state = await run_chat_pipeline(
         question=question,
         conversation_id=conv.id,
         owner_id=resolved_owner,
-        db=db,
+        db=active_db,
         student_email=student_email,
         student_name=student_name,
         is_authenticated=is_authenticated,
@@ -78,6 +109,7 @@ async def process_chat(
         langfuse_trace=langfuse_trace,
         greeting_resolver=greeting_resolver,
         guest_token=guest_token,
+        db_available=db_available,
     )
 
     total_ms = max(1, int(time.time() * 1000.0 - start_ms))
