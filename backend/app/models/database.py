@@ -61,6 +61,10 @@ def _build_async_engine_config(raw_url: str) -> tuple[str, dict]:
         if needs_ssl:
             connect_args["ssl"] = "require"
 
+        # PgBouncer transaction poolers (Neon -pooler, Supabase port 6543/pooler) disallow asyncpg prepared statement caching
+        if "-pooler." in host or "pooler.supabase" in host or parts.port == 6543:
+            connect_args["statement_cache_size"] = 0
+
         clean_url = urlunsplit(
             (parts.scheme, parts.netloc, parts.path, urlencode(filtered), parts.fragment)
         )
