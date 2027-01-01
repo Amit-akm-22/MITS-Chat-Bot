@@ -13,6 +13,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.models.database import async_session
 from app.models.schemas import ChatResponse, Citation
 from app.services.graph import run_chat_pipeline
 from app.services.memory import resolve_or_create_conversation
@@ -22,8 +23,8 @@ logger = logging.getLogger(__name__)
 
 async def process_chat(
     question: str,
-    session_id: Optional[str],
-    db: AsyncSession,
+    session_id: Optional[str] = None,
+    db: Optional[AsyncSession] = None,
     debug: bool = False,
     student_email: Optional[str] = None,
     student_name: Optional[str] = None,
@@ -35,6 +36,22 @@ async def process_chat(
     langfuse_trace: Any = None,
 ) -> ChatResponse:
     """Process a chat question end-to-end through the unified LangGraph persistent StateGraph."""
+    if db is None:
+        async with async_session() as own_db:
+            return await process_chat(
+                question=question,
+                session_id=session_id,
+                db=own_db,
+                debug=debug,
+                student_email=student_email,
+                student_name=student_name,
+                owner_id=owner_id,
+                is_authenticated=is_authenticated,
+                bypass_cache=bypass_cache,
+                greeting_resolver=greeting_resolver,
+                guest_token=guest_token,
+                langfuse_trace=langfuse_trace,
+            )
     start_ms = time.time() * 1000.0
     resolved_owner = owner_id or (
         f"user:{student_email.strip().lower()}" if student_email else f"guest:{session_id or uuid.uuid4()}"
@@ -82,11 +99,12 @@ async def process_chat(
     ]
 
     prompt_debug = None
-    if debug and final_state.get("internal_prompt"):
+    if debug:
         prompt_debug = {
             "full_prompt": final_state.get("internal_prompt"),
             "contextualized_question": final_state.get("contextualized_question"),
             "context_dependent": final_state.get("context_dependent"),
+            "retrieved_chunks": [c.get("text", "") for c in (final_state.get("retrieved_chunks") or [])],
         }
 
     return ChatResponse(
