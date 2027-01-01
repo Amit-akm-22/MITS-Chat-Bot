@@ -40,6 +40,10 @@ settings = get_settings()
 REQUEST_TIMEOUT = getattr(settings, "SCRAPER_TIMEOUT", 30)
 MIN_TEXT_LENGTH = 80          # chars; pages shorter than this are skipped
 MAX_QUEUE_SIZE  = 50_000      # hard safety cap on BFS queue
+_BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+)
 
 # Trusted MITS domains — the crawler will NEVER follow links outside this set.
 _raw_allowed = getattr(
@@ -141,13 +145,22 @@ def _should_skip(url: str) -> bool:
 
 async def _fetch_text(url: str, verify_ssl: bool = True) -> Optional[str]:
     """Lightweight HTTP GET for robots.txt / sitemap.xml (no browser needed)."""
-    try:
-        async with httpx.AsyncClient(timeout=15, follow_redirects=True, verify=verify_ssl) as c:
-            r = await c.get(url, headers={"User-Agent": "MITS-AI-Chatbot/2.0 (Educational)"})
-            if r.status_code == 200:
-                return r.text
-    except Exception:
-        pass
+    headers = {"User-Agent": _BROWSER_UA}
+    for verify_opt in ((True, False) if verify_ssl else (False,)):
+        try:
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(5.0, connect=4.0),
+                follow_redirects=True,
+                verify=verify_opt,
+            ) as c:
+                r = await c.get(url, headers=headers)
+                if r.status_code == 200:
+                    return r.text
+                return None
+        except Exception as e:
+            if verify_opt and ("certificate" in str(e).lower() or "ssl" in str(e).lower()):
+                continue
+            return None
     return None
 
 
@@ -505,12 +518,20 @@ class SmartCrawler:
             "discovered_total": len(self.visited) + len(queue),
         })
 
-        async with httpx.AsyncClient(
-            timeout=REQUEST_TIMEOUT,
+        http_timeout = httpx.Timeout(float(REQUEST_TIMEOUT), connect=8.0, read=15.0)
+        http_headers = {
+            "User-Agent": _BROWSER_UA,
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+        verify_mode = self.verify_ssl
+        client = httpx.AsyncClient(
+            timeout=http_timeout,
             follow_redirects=True,
-            verify=self.verify_ssl,
-            headers={"User-Agent": "Mozilla/5.0 (compatible; MITS-AI-Bot/2.0)"},
-        ) as client:
+            verify=verify_mode,
+            headers=http_headers,
+        )
+        try:
             while queue and len(self.scraped_pages) < self.max_pages and len(self.visited) < MAX_QUEUE_SIZE:
                 if self._is_cancelled():
                     logger.info("HTTP crawler loop stopped cleanly on cancellation request")
@@ -539,7 +560,26 @@ class SmartCrawler:
                 })
 
                 try:
-                    resp = await client.get(norm_url)
+                    try:
+                        resp = await client.get(norm_url)
+                    except Exception as ssl_exc:
+                        err_txt = f"{type(ssl_exc).__name__} {ssl_exc}".lower()
+                        if verify_mode and ("certificate" in err_txt or "ssl" in err_txt):
+                            verify_mode = False
+                            await client.aclose()
+                            client = httpx.AsyncClient(
+                                timeout=http_timeout,
+                                follow_redirects=True,
+                                verify=False,
+                                headers=http_headers,
+                            )
+                            self._emit_progress({
+                                "event": ("info", f"Retrying {norm_url} with relaxed SSL verification (incomplete MITS cert chain)"),
+                            })
+                            resp = await client.get(norm_url)
+                        else:
+                            raise
+
                     ctype = resp.headers.get("content-type", "").lower()
                     if "application/pdf" in ctype or norm_url.lower().endswith(".pdf"):
                         if norm_url not in self.pdf_urls:
@@ -580,15 +620,21 @@ class SmartCrawler:
                             "event": ("info", f"Scraped [{len(self.scraped_pages)}/{self.max_pages}] {title[:70]}"),
                         })
                 except Exception as e:
-                    self.errors.append({"url": norm_url, "error": f"httpx: {e}"})
+                    err_msg = f"{type(e).__name__}: {e}" if str(e) else type(e).__name__
+                    self.errors.append({"url": norm_url, "error": f"httpx: {err_msg}"})
+                    hint = ""
+                    if isinstance(e, httpx.ConnectTimeout):
+                        hint = " (campus server did not respond from Render IP)"
                     self._emit_progress({
                         "errors_count": len(self.errors),
-                        "event": ("warn", f"HTTP error on {norm_url}: {e}"),
+                        "event": ("warn", f"HTTP error on {norm_url}: {err_msg}{hint}"),
                     })
 
                 delay_sec = getattr(self, "delay", getattr(settings, "SCRAPER_DELAY", 1.0))
                 if delay_sec > 0:
                     await asyncio.sleep(delay_sec)
+        finally:
+            await client.aclose()
 
         logger.info(f"httpx fallback crawl finished: {len(self.scraped_pages)} pages, {len(self.pdf_urls)} PDFs")
         return self.scraped_pages

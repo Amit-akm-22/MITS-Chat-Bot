@@ -515,9 +515,16 @@ async def crawl_and_ingest(
 
     if not pages:
         if track_progress:
+            last_err = crawler.errors[-1]["error"] if crawler.errors else None
+            phase_msg = (
+                f"No readable pages returned ({last_err})"
+                if last_err
+                else "No new readable HTML pages returned."
+            )
             crawl_tracker.finish(
-                status="cancelled" if crawl_tracker.cancel_requested else "completed",
-                phase="No new readable HTML pages returned." if not crawl_tracker.cancel_requested else None,
+                status="cancelled" if crawl_tracker.cancel_requested else ("failed" if last_err else "completed"),
+                phase=None if crawl_tracker.cancel_requested else phase_msg,
+                error_message=last_err,
             )
         return {"status": "empty", "pages_processed": 0, "chunks_indexed": 0}
 
