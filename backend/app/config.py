@@ -187,7 +187,8 @@ class Settings(BaseSettings):
             parts = urlsplit(url)
             host = (parts.hostname or "").lower()
             query = dict(parse_qsl(parts.query, keep_blank_values=True))
-            query.setdefault("connect_timeout", "8")
+            query.pop("channel_binding", None)
+            query.setdefault("connect_timeout", "15")
             if "sslmode" not in query and any(
                 host.endswith(suffix)
                 for suffix in (".render.com", ".neon.tech", ".supabase.co", ".supabase.com")

@@ -24,12 +24,108 @@ logger = logging.getLogger(__name__)
 
 
 
-async def _background_warmup() -> None:
-    """Run non-critical health checks, model preloading & golden knowledge seeding in background.
+async def _background_warmup(app: FastAPI) -> None:
+    """Initialize DB schema/checkpointer, run non-critical health checks & seed knowledge in background.
 
-    Keeps FastAPI startup non-blocking so Render detects an open $PORT immediately (<2s).
+    Keeps FastAPI startup non-blocking so Render detects an open $PORT immediately (<1s),
+    while giving cloud PostgreSQL (e.g. Neon) generous time for cold-start wake & DDL.
     """
-    logger.info("🔄 Running background warm-up tasks...")
+    logger.info("🔄 Running background initialization & warm-up tasks...")
+
+    from app.services.fallback_store import can_resolve_db_host, is_db_connection_error
+
+    db_ready = False
+    # 1. Check PostgreSQL + pgvector Connection & create missing tables
+    try:
+        if not await can_resolve_db_host(settings.postgres_psycopg_dsn):
+            raise OSError("PostgreSQL hostname could not be resolved via DNS")
+        await asyncio.wait_for(init_db(), timeout=60.0)
+        db_ready = True
+        logger.info("✅ PostgreSQL DB connected & pgvector initialized")
+    except Exception as e:
+        logger.error(f"❌ PostgreSQL connection/init failed ({type(e).__name__}): {e}")
+
+    # 2. Column migration guard (safe IF NOT EXISTS)
+    if db_ready:
+        try:
+            from sqlalchemy import text
+            from app.models.database import engine
+            async with engine.begin() as conn:
+                await conn.execute(text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS trust_score FLOAT NOT NULL DEFAULT 0.5"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS source_type VARCHAR(30) NOT NULL DEFAULT 'web_crawl'"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_dc_source_type "
+                    "ON document_chunks (source_type)"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS rl_reward FLOAT NOT NULL DEFAULT 1.0"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS rl_positive_count INTEGER NOT NULL DEFAULT 0"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE document_chunks "
+                    "ADD COLUMN IF NOT EXISTS rl_negative_count INTEGER NOT NULL DEFAULT 0"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE chat_history "
+                    "ADD COLUMN IF NOT EXISTS conversation_id VARCHAR(36) "
+                    "REFERENCES conversations(id) ON DELETE SET NULL"
+                ))
+                await conn.execute(text(
+                    "ALTER TABLE chat_history "
+                    "ADD COLUMN IF NOT EXISTS user_id VARCHAR(255)"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_history_conversation_id ON chat_history (conversation_id)"
+                ))
+                await conn.execute(text(
+                    "CREATE INDEX IF NOT EXISTS ix_chat_history_user_id ON chat_history (user_id)"
+                ))
+            logger.info("✅ DB migration: trust_score, source_type & conversation columns ready")
+        except Exception as e:
+            logger.warning(f"⚠️ Column migration warning (may already exist): {type(e).__name__}: {e}")
+
+    # 3. Initialize LangGraph PostgreSQL Checkpointer Pool
+    if db_ready:
+        pg_pool = None
+        try:
+            from psycopg_pool import AsyncConnectionPool
+            from psycopg.rows import dict_row
+            from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+            from app.services.graph import set_graph_checkpointer
+
+            pg_pool = AsyncConnectionPool(
+                conninfo=settings.postgres_psycopg_dsn,
+                min_size=1,
+                max_size=min(6, settings.CHECKPOINTER_POOL_MAX_SIZE),
+                open=False,
+                kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
+            )
+            await asyncio.wait_for(pg_pool.open(), timeout=25.0)
+            checkpointer = AsyncPostgresSaver(pg_pool)
+            await asyncio.wait_for(checkpointer.setup(), timeout=25.0)
+            app.state.pg_pool = pg_pool
+            app.state.checkpointer = checkpointer
+            set_graph_checkpointer(checkpointer)
+            logger.info("✅ LangGraph AsyncPostgresSaver checkpointer pool initialized")
+        except Exception as e:
+            if pg_pool is not None:
+                try:
+                    await pg_pool.close()
+                except Exception:
+                    pass
+            app.state.pg_pool = None
+            app.state.checkpointer = None
+            logger.warning(f"⚠️ LangGraph AsyncPostgresSaver init skipped (using MemorySaver fallback): {type(e).__name__}: {e}")
 
     from app.services.llm_service import check_ollama_health
     try:
@@ -81,21 +177,23 @@ async def _background_warmup() -> None:
         logger.error(f"❌ Langfuse connection error: {e}")
 
     # Auto-seed Golden Knowledge (idempotent)
-    try:
-        from app.models.database import async_session
-        from app.services.ingestion_pipeline import seed_golden_knowledge_from_files
-        async with async_session() as db:
-            seeded = await seed_golden_knowledge_from_files(db)
-        if seeded:
-            logger.info(f"✅ Golden knowledge auto-seed complete: {seeded} chunks indexed")
-        else:
-            logger.info("ℹ️ Golden knowledge already present — skipping seed")
-    except Exception as e:
-        from app.services.fallback_store import is_db_connection_error
-        if is_db_connection_error(e):
-            logger.warning(f"⚠️ Golden knowledge DB seed skipped (database unreachable: {e}); bundled fallback active")
-        else:
-            logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
+    if db_ready:
+        try:
+            from app.models.database import async_session
+            from app.services.ingestion_pipeline import seed_golden_knowledge_from_files
+            async with async_session() as db:
+                seeded = await seed_golden_knowledge_from_files(db)
+            if seeded:
+                logger.info(f"✅ Golden knowledge auto-seed complete: {seeded} chunks indexed")
+            else:
+                logger.info("ℹ️ Golden knowledge already present — skipping seed")
+        except Exception as e:
+            if is_db_connection_error(e):
+                logger.warning(f"⚠️ Golden knowledge DB seed skipped (database unreachable: {e}); bundled fallback active")
+            else:
+                logger.error(f"❌ Golden knowledge seeding failed: {e}", exc_info=True)
+    else:
+        logger.info("ℹ️ Golden knowledge DB seed skipped (database unavailable); bundled fallback active")
 
     logger.info("✅ Background warm-up complete.")
 
@@ -107,100 +205,12 @@ async def lifespan(app: FastAPI):
     logger.info(f"🚀 Starting {settings.APP_NAME} v{settings.APP_VERSION}")
     logger.info("="*50)
 
-    # 1. Check PostgreSQL + pgvector Connection (fast bounded wait so port binds promptly)
-    try:
-        await asyncio.wait_for(init_db(), timeout=15.0)
-        logger.info("✅ PostgreSQL DB connected & pgvector initialized")
-    except Exception as e:
-        logger.error(f"❌ PostgreSQL connection failed: {e}")
+    app.state.pg_pool = None
+    app.state.checkpointer = None
 
-    # 2. Column migration guard (safe IF NOT EXISTS)
-    try:
-        from sqlalchemy import text
-        from app.models.database import engine
-        async with engine.begin() as conn:
-            await conn.execute(text(
-                "ALTER TABLE document_chunks "
-                "ADD COLUMN IF NOT EXISTS trust_score FLOAT NOT NULL DEFAULT 0.5"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE document_chunks "
-                "ADD COLUMN IF NOT EXISTS source_type VARCHAR(30) NOT NULL DEFAULT 'web_crawl'"
-            ))
-            await conn.execute(text(
-                "CREATE INDEX IF NOT EXISTS ix_dc_source_type "
-                "ON document_chunks (source_type)"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE document_chunks "
-                "ADD COLUMN IF NOT EXISTS rl_reward FLOAT NOT NULL DEFAULT 1.0"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE document_chunks "
-                "ADD COLUMN IF NOT EXISTS rl_positive_count INTEGER NOT NULL DEFAULT 0"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE document_chunks "
-                "ADD COLUMN IF NOT EXISTS rl_negative_count INTEGER NOT NULL DEFAULT 0"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE chat_history "
-                "ADD COLUMN IF NOT EXISTS conversation_id VARCHAR(36) "
-                "REFERENCES conversations(id) ON DELETE SET NULL"
-            ))
-            await conn.execute(text(
-                "ALTER TABLE chat_history "
-                "ADD COLUMN IF NOT EXISTS user_id VARCHAR(255)"
-            ))
-            await conn.execute(text(
-                "CREATE INDEX IF NOT EXISTS ix_chat_history_conversation_id ON chat_history (conversation_id)"
-            ))
-            await conn.execute(text(
-                "CREATE INDEX IF NOT EXISTS ix_chat_history_user_id ON chat_history (user_id)"
-            ))
-        logger.info("✅ DB migration: trust_score, source_type & conversation columns ready")
-    except Exception as e:
-        logger.warning(f"⚠️ Column migration warning (may already exist): {e}")
-
-    # 3. Initialize LangGraph PostgreSQL Checkpointer Pool
-    pg_pool = None
-    try:
-        from app.services.fallback_store import can_resolve_db_host
-        if not await can_resolve_db_host(settings.postgres_psycopg_dsn):
-            raise OSError("PostgreSQL hostname could not be resolved via DNS")
-
-        from psycopg_pool import AsyncConnectionPool
-        from psycopg.rows import dict_row
-        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-        from app.services.graph import set_graph_checkpointer
-
-        pg_pool = AsyncConnectionPool(
-            conninfo=settings.postgres_psycopg_dsn,
-            min_size=settings.CHECKPOINTER_POOL_MIN_SIZE,
-            max_size=settings.CHECKPOINTER_POOL_MAX_SIZE,
-            open=False,
-            kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
-        )
-        await asyncio.wait_for(pg_pool.open(), timeout=8.0)
-        checkpointer = AsyncPostgresSaver(pg_pool)
-        await asyncio.wait_for(checkpointer.setup(), timeout=8.0)
-        app.state.pg_pool = pg_pool
-        app.state.checkpointer = checkpointer
-        set_graph_checkpointer(checkpointer)
-        logger.info("✅ LangGraph AsyncPostgresSaver checkpointer pool initialized")
-    except Exception as e:
-        if pg_pool is not None:
-            try:
-                await pg_pool.close()
-            except Exception:
-                pass
-        app.state.pg_pool = None
-        app.state.checkpointer = None
-        logger.warning(f"⚠️ LangGraph AsyncPostgresSaver init skipped (using MemorySaver fallback): {e}")
-
-    # 4. Run heavy warm-ups/seeding asynchronously so Render port scan succeeds immediately
-    warmup_task = asyncio.create_task(_background_warmup())
-    logger.info("⚡ Port bind ready — background warm-up running.")
+    # Run DB setup, migrations, checkpointer & seeding asynchronously so Render $PORT binds immediately (<1s)
+    warmup_task = asyncio.create_task(_background_warmup(app))
+    logger.info("⚡ Port bind ready — background DB & warm-up running.")
 
     yield
 

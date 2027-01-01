@@ -28,7 +28,7 @@ def _build_async_engine_config(raw_url: str) -> tuple[str, dict]:
     elif url.startswith("postgresql://") and not url.startswith("postgresql+asyncpg://"):
         url = url.replace("postgresql://", "postgresql+asyncpg://", 1)
 
-    connect_args: dict = {"timeout": 10}
+    connect_args: dict = {"timeout": 20}
     try:
         parts = urlsplit(url)
         host = (parts.hostname or "").lower()
@@ -612,7 +612,8 @@ class RagasEvalItem(Base):
 # ── Database Lifecycle ───────────────────────────────────
 
 async def init_db():
-    """Create all tables and enable pgvector/pg_trgm extensions when supported."""
+    """Enable pgvector/pg_trgm extensions and create any missing tables cleanly in committed steps."""
+    # Step 1: Enable extensions & discover existing tables (committed immediately)
     async with engine.begin() as conn:
         for ext in ("vector", "pg_trgm"):
             try:
@@ -623,9 +624,32 @@ async def init_db():
 
         vec_res = await conn.execute(text("SELECT 1 FROM pg_type WHERE typname = 'vector'"))
         has_vector = bool(vec_res.scalar())
+        tables_res = await conn.execute(
+            text("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        )
+        existing_tables = {row[0] for row in tables_res.fetchall()}
 
-        if has_vector:
-            await conn.run_sync(Base.metadata.create_all)
+    # Step 2: Only create missing tables (skips ~60 checkfirst roundtrips on subsequent boots)
+    if has_vector:
+        target_tables = [t for t in Base.metadata.sorted_tables if t.name not in existing_tables]
+    else:
+        target_tables = [
+            t for t in Base.metadata.sorted_tables
+            if t.name not in existing_tables
+            and not any(col.type.__class__.__name__.lower() == "vector" for col in t.columns)
+        ]
+
+    if target_tables:
+        async with engine.begin() as conn:
+            await conn.run_sync(
+                lambda sync_conn: Base.metadata.create_all(
+                    sync_conn, tables=target_tables, checkfirst=True
+                )
+            )
+
+    # Step 3: Ensure HNSW vector index on user_memories exists
+    if has_vector:
+        async with engine.begin() as conn:
             try:
                 async with conn.begin_nested():
                     await conn.execute(text(
@@ -634,13 +658,6 @@ async def init_db():
                     ))
             except Exception:
                 pass
-        else:
-            # Plain PostgreSQL without pgvector: still create conversation, auth & analytics tables
-            non_vector_tables = [
-                t for t in Base.metadata.sorted_tables
-                if not any(col.type.__class__.__name__.lower() == "vector" for col in t.columns)
-            ]
-            await conn.run_sync(lambda sync_conn: Base.metadata.create_all(sync_conn, tables=non_vector_tables))
 
 
 async def get_db() -> AsyncSession:
