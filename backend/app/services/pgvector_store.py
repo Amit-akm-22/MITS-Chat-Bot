@@ -80,23 +80,21 @@ class PgVectorStore:
         self,
         db: AsyncSession,
         chunks: List[str],
-        embeddings: np.ndarray,
+        embeddings: Optional[np.ndarray],
         metadata: List[Dict],
     ) -> int:
         """
-        Insert document chunks with embeddings into PostgreSQL.
-
-        Args:
-            chunks: List of text chunks
-            embeddings: (N, 768) numpy array
-            metadata: List of dicts with document_id, filename, category, source_url,
-                      chunk_index, trust_score (0-1), source_type
-        Returns:
-            Number of chunks inserted
+        Insert document chunks with optional embeddings into PostgreSQL.
+        If embeddings is None (e.g. cloud deployment without Ollama), chunks are
+        stored with embedding=None so keyword, metadata, and person searches still work.
         """
         inserted = 0
-        for i, (chunk_text, emb) in enumerate(zip(chunks, embeddings)):
+        for i, chunk_text in enumerate(chunks):
             meta = metadata[i] if i < len(metadata) else {}
+            emb_val = None
+            if embeddings is not None and i < len(embeddings):
+                raw_emb = embeddings[i]
+                emb_val = raw_emb.tolist() if hasattr(raw_emb, "tolist") else list(raw_emb)
             chunk = DocumentChunk(
                 id=str(uuid.uuid4()),
                 document_id=meta.get("document_id", ""),
@@ -105,7 +103,7 @@ class PgVectorStore:
                 category=meta.get("category", "general"),
                 source_url=meta.get("source_url", ""),
                 filename=meta.get("filename", ""),
-                embedding=emb.tolist(),
+                embedding=emb_val,
                 trust_score=float(meta.get("trust_score", 0.5)),
                 source_type=meta.get("source_type", "web_crawl"),
             )
@@ -220,7 +218,38 @@ class PgVectorStore:
 
         stmt = stmt.order_by(rank.desc()).limit(top_k)
         result = await db.execute(stmt)
-        rows = result.all()
+        rows = list(result.all())
+
+        # Relaxed OR full-text fallback when strict AND matching returns few hits (important when vector search is off)
+        if len(rows) < 3 and not _looks_like_person_query(query):
+            import re as _re
+            terms = [
+                t for t in _re.findall(r"[a-zA-Z0-9]+", query.lower())
+                if len(t) >= 3 and t not in _QUERY_STOPWORDS
+            ]
+            if terms:
+                or_query_str = " | ".join(dict.fromkeys(terms[:8]))
+                try:
+                    or_ts_query = func.to_tsquery("english", or_query_str)
+                    or_rank = func.ts_rank(ts_vector, or_ts_query)
+                    or_stmt = (
+                        select(DocumentChunk, or_rank.label("score"))
+                        .where(ts_vector.op("@@")(or_ts_query))
+                    )
+                    if category:
+                        or_stmt = or_stmt.where(
+                            or_(DocumentChunk.category == category, DocumentChunk.source_type == "golden_knowledge")
+                        )
+                    or_stmt = or_stmt.order_by(or_rank.desc()).limit(top_k)
+                    seen_ids = {r.DocumentChunk.id for r in rows}
+                    for r in (await db.execute(or_stmt)).all():
+                        if r.DocumentChunk.id not in seen_ids:
+                            rows.append(r)
+                            seen_ids.add(r.DocumentChunk.id)
+                            if len(rows) >= top_k:
+                                break
+                except Exception as or_e:
+                    logger.debug(f"Relaxed OR keyword search skipped: {or_e}")
 
         return [
             {
@@ -365,7 +394,7 @@ class PgVectorStore:
         self,
         db: AsyncSession,
         query: str,
-        query_embedding: List[float],
+        query_embedding: Optional[List[float]] = None,
         top_k: int = 15,
         category: Optional[str] = None,
         semantic_weight: float = 0.7,
@@ -374,17 +403,14 @@ class PgVectorStore:
     ) -> List[Dict]:
         """
         Reciprocal Rank Fusion (RRF) of semantic + keyword (+ optional graph) search.
-
-        Backward compatible: when `graph_results` is None the fusion is exactly the
-        prior semantic+keyword RRF. When graph results are supplied (and graph
-        retrieval is enabled), the three signals are fused using the configurable
-        VECTOR_WEIGHT / BM25_WEIGHT / GRAPH_WEIGHT.
-
-        Returns merged, deduplicated results ranked by combined score.
+        When `query_embedding` is None (e.g. Ollama unavailable on Render), seamlessly
+        runs keyword + metadata + person + Knowledge Graph retrieval without crashing.
         """
-        semantic_results = await self.semantic_search(
-            db, query_embedding, top_k=top_k, category=category
-        )
+        semantic_results: List[Dict] = []
+        if query_embedding is not None and len(query_embedding) > 0:
+            semantic_results = await self.semantic_search(
+                db, query_embedding, top_k=top_k, category=category
+            )
         keyword_results = await self.keyword_search(
             db, query, top_k=top_k, category=category
         )
@@ -394,20 +420,20 @@ class PgVectorStore:
 
         use_graph = bool(graph_results) and settings.GRAPH_RETRIEVAL_ENABLED
         if use_graph:
-            # Three-way fusion with operator-tunable weights.
             signals = [
                 (metadata_results, 1.0),
-                (semantic_results, settings.VECTOR_WEIGHT),
-                (keyword_results, settings.BM25_WEIGHT),
+                (keyword_results, settings.BM25_WEIGHT if semantic_results else max(settings.BM25_WEIGHT, 0.7)),
                 (graph_results, settings.GRAPH_WEIGHT),
             ]
+            if semantic_results:
+                signals.append((semantic_results, settings.VECTOR_WEIGHT))
         else:
-            # Preserve historical behaviour for existing callers.
             signals = [
                 (metadata_results, 1.0),
-                (semantic_results, semantic_weight),
-                (keyword_results, keyword_weight),
+                (keyword_results, keyword_weight if semantic_results else max(keyword_weight, 0.8)),
             ]
+            if semantic_results:
+                signals.append((semantic_results, semantic_weight))
 
         # ── Person-name boost: add direct ILIKE signal for entity queries ──
         # This ensures that if the query looks like a person name (e.g. "nishant jain"),

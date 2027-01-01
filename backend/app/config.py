@@ -104,6 +104,7 @@ class Settings(BaseSettings):
     SECRET_KEY: str = "change-this-to-a-secure-random-string"
     ACCESS_TOKEN_EXPIRE_MINUTES: int = 60
     CORS_ORIGINS: str = ""  # Comma-separated list of allowed frontend URLs (e.g. https://my-app.vercel.app)
+    CORS_ORIGIN_REGEX: str = r"https://.*\.vercel\.app"  # Allow Vercel production & preview URLs by default
 
     # ── Google OAuth ─────────────────────────────────────
     GOOGLE_CLIENT_ID: str = ""

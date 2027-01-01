@@ -27,4 +27,4 @@ COPY . .
 ENV PORT=8100
 EXPOSE 8100
 
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8100} --workers ${WORKERS:-2}"]
+CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8100} --workers ${WORKERS:-1}"]

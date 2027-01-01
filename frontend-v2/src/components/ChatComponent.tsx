@@ -942,15 +942,20 @@ export function ChatComponent() {
         );
         refreshConversationsFromServer();
       }
-    } catch (err: any) {
-      if (err?.name === "AbortError" || controller.signal.aborted) {
+    } catch (err: unknown) {
+      const errObj = err as { name?: string; message?: string };
+      if (errObj?.name === "AbortError" || controller.signal.aborted) {
         // Stopped intentionally by user
         return;
       }
       console.error(err);
+      const errDetail =
+        errObj?.message && errObj.message !== "Failed to fetch"
+          ? errObj.message
+          : "Unable to reach the AI backend server. Please verify backend URL and CORS configuration.";
       setMessages((p) =>
         p.map((m) =>
-          m.id === botId ? { ...m, content: "Sorry, I encountered an error. Please try again.", isStreaming: false } : m
+          m.id === botId ? { ...m, content: `Sorry, I encountered an error: ${errDetail}`, isStreaming: false } : m
         )
       );
     } finally {

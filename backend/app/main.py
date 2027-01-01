@@ -228,14 +228,41 @@ app = FastAPI(
 )
 
 # ── CORS ─────────────────────────────────────────────────
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=[
+def _build_cors_config() -> tuple[list[str], str | None]:
+    from urllib.parse import urlparse
+
+    origins = {
         "https://chatbot.mitsgwalior.in",
         "http://localhost:3000",
         "http://localhost:3100",
         "http://localhost:5173",
-    ],
+    }
+    wildcard = False
+    if settings.CORS_ORIGINS:
+        for raw in settings.CORS_ORIGINS.split(","):
+            val = raw.strip().rstrip("/")
+            if not val:
+                continue
+            if val == "*":
+                wildcard = True
+            else:
+                origins.add(val)
+
+    if settings.NBN_FRONTEND_REDIRECT:
+        parsed = urlparse(settings.NBN_FRONTEND_REDIRECT.strip())
+        if parsed.scheme and parsed.netloc:
+            origins.add(f"{parsed.scheme}://{parsed.netloc}")
+
+    regex = r"https?://.*" if wildcard else (settings.CORS_ORIGIN_REGEX.strip() or None)
+    return sorted(origins), regex
+
+
+_cors_origins, _cors_regex = _build_cors_config()
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=_cors_origins,
+    allow_origin_regex=_cors_regex,
     allow_credentials=True,
     allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
     allow_headers=["Authorization", "Content-Type", "Accept", "X-Guest-Token"],

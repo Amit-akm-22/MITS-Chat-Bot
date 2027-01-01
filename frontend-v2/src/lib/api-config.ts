@@ -1,22 +1,31 @@
 /**
  * API Configuration
- * 
- * In production, we use relative paths (/api) which are proxied by Nginx.
- * In development, we use the hardcoded localhost address of the FastAPI backend.
+ *
+ * Local development defaults to http://localhost:8100/api.
+ * Production (Vercel) uses NEXT_PUBLIC_API_URL (e.g. https://your-backend.onrender.com/api),
+ * or falls back to /api when proxied through Next.js API route / Nginx.
  */
 
-const IS_PRODUCTION = process.env.NODE_ENV === 'production';
+const IS_PRODUCTION = process.env.NODE_ENV === "production";
 
-// The base URL defaults to the .env variable. 
-// Fallback to /api for production or http://localhost:8100/api for local dev.
-export const API_BASE_URL = process.env.NEXT_PUBLIC_API_URL || (IS_PRODUCTION ? '/api' : 'http://localhost:8100/api');
+function normalizeApiBaseUrl(rawUrl?: string): string {
+  const trimmed = (rawUrl || "").trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    return IS_PRODUCTION ? "/api" : "http://localhost:8100/api";
+  }
+  if (trimmed === "/api") {
+    return "/api";
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed.endsWith("/api") ? trimmed : `${trimmed}/api`;
+  }
+  return trimmed;
+}
+
+export const API_BASE_URL = normalizeApiBaseUrl(process.env.NEXT_PUBLIC_API_URL);
 
 export const getApiUrl = (endpoint: string) => {
-  // Ensure the endpoint starts with a slash
-  const path = endpoint.startsWith('/') ? endpoint : `/${endpoint}`;
-  
-  // If the endpoint already starts with /api (from legacy code), remove it to avoid /api/api
-  const cleanPath = path.startsWith('/api') ? path.replace('/api', '') : path;
-  
-  return `${API_BASE_URL}${cleanPath}`;
+  const path = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
+  const cleanPath = path.startsWith("/api") ? path.slice(4) || "/" : path;
+  return `${API_BASE_URL}${cleanPath.startsWith("/") ? cleanPath : `/${cleanPath}`}`;
 };

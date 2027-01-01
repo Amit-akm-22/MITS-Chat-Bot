@@ -668,7 +668,11 @@ async def nbn_tool_node(state: ChatGraphState, config: RunnableConfig, writer: S
     if state.get("nbn_is_mixed") and db is not None:
         try:
             store = get_pgvector_store()
-            emb = await generate_embedding(state["contextualized_question"])
+            emb = None
+            try:
+                emb = await generate_embedding(state["contextualized_question"])
+            except Exception:
+                emb = None
             context_chunks = await store.hybrid_search(
                 db=db,
                 query=state["contextualized_question"],
@@ -756,18 +760,18 @@ async def retrieve_node(state: ChatGraphState, config: RunnableConfig, writer: S
                 except Exception:
                     pass
 
-        # 4. PGVector + BM25 Hybrid Search + RRF merge
+        # 4. PGVector + BM25 Hybrid Search + RRF merge (continues with keyword/metadata/person if embeddings unavailable)
         store = get_pgvector_store()
         all_candidates: List[Dict[str, Any]] = []
         seen_chunk_keys = set()
-        for idx, q_item in enumerate(queries):
-            if idx >= len(embeddings_list):
-                break
+        active_queries = queries if embeddings_list else queries[:2]
+        for idx, q_item in enumerate(active_queries):
+            emb = embeddings_list[idx] if idx < len(embeddings_list) else None
             try:
                 hits = await store.hybrid_search(
                     db=db,
                     query=q_item,
-                    query_embedding=embeddings_list[idx],
+                    query_embedding=emb,
                     top_k=settings.RETRIEVAL_TOP_K,
                     graph_results=graph_results if idx == 0 else None,
                 )

@@ -54,24 +54,22 @@ async def check_health(db: AsyncSession = Depends(get_db)):
     except Exception:
         status_dict["pgvector"] = "error"
 
-    # 3. Redis Check
+    # 3. Redis Check (optional optimization layer; PG remains authoritative)
     try:
-        from app.services.memory import _get_redis
-        redis_client = await _get_redis()
+        from app.services.memory import get_redis
+        redis_client = await get_redis()
         if redis_client:
             await redis_client.ping()
             status_dict["redis"] = "ok"
         else:
-            status_dict["redis"] = "disconnected"
-            status_dict["status"] = "degraded"
+            status_dict["redis"] = "unavailable (postgresql fallback active)"
     except Exception as e:
-        status_dict["redis"] = f"error: {e}"
-        status_dict["status"] = "degraded"
+        status_dict["redis"] = f"unavailable ({e})"
 
     # 4. LLM & Embeddings Check
     # [OLLAMA — DISABLED FOR LLM GENERATION]
     # Primary LLM generation is handled by Groq Cloud API.
-    # Ollama is still used to host nomic-embed-text for vector embeddings.
+    # Ollama is optional for vector embeddings; hybrid keyword+metadata+rerank fallback remains active.
     try:
         from app.services.llm_service import check_ollama_health
         groq_ok = await check_ollama_health()
@@ -83,19 +81,15 @@ async def check_health(db: AsyncSession = Depends(get_db)):
         status_dict["status"] = "degraded"
 
     try:
-        async with httpx.AsyncClient(timeout=3) as client:
+        async with httpx.AsyncClient(timeout=2.5) as client:
             response = await client.get(f"{settings.OLLAMA_BASE_URL}/api/tags")
             if response.status_code == 200:
                 models = [m["name"] for m in response.json().get("models", [])]
                 has_emb = any(settings.EMBEDDING_MODEL in m for m in models)
-                status_dict["embedding_model"] = "ok" if has_emb else f"missing {settings.EMBEDDING_MODEL}"
-                if not has_emb:
-                    status_dict["status"] = "degraded"
+                status_dict["embedding_model"] = "ok" if has_emb else f"missing {settings.EMBEDDING_MODEL} (keyword fallback active)"
             else:
-                status_dict["embedding_model"] = "error"
-                status_dict["status"] = "degraded"
-    except Exception as e:
-        status_dict["embedding_model"] = "unreachable"
-        status_dict["status"] = "degraded"
+                status_dict["embedding_model"] = "keyword-fallback (ollama error)"
+    except Exception:
+        status_dict["embedding_model"] = "keyword-fallback (no ollama)"
 
     return HealthResponse(**status_dict)

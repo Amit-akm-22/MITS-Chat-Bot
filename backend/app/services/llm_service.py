@@ -469,6 +469,13 @@ async def generate_response(
     # Response field was: response.json()["response"]
     # ──────────────────────────────────────────────────────────────────────
 
+    if not settings.GROQ_API_KEY:
+        logger.error("GROQ_API_KEY is not configured in environment variables")
+        return _error_response(
+            "Server configuration error: GROQ_API_KEY is missing in backend environment variables.",
+            "config-error",
+        )
+
     # [GROQ] Select model: use escalation model for complex queries, fast model otherwise.
     model = settings.GROQ_ESCALATION_MODEL if use_escalation else settings.GROQ_MODEL
 
@@ -601,6 +608,11 @@ async def generate_response_stream(
     # ─────────────────────────────────────────────────────────────────────────
 
     # [GROQ] Use the fast model for streaming (escalation is slower, less useful for SSE UX)
+    if not settings.GROQ_API_KEY:
+        logger.error("GROQ_API_KEY is not configured in environment variables")
+        yield "Server configuration error: GROQ_API_KEY is missing in backend environment variables."
+        return
+
     model = settings.GROQ_MODEL
 
     try:
@@ -972,6 +984,11 @@ async def generate_nbn_response_stream(
     prompt = build_nbn_status_prompt(
         question, nbn_data, context_chunks, memory_context, owner_name=owner_name
     )
+    if not settings.GROQ_API_KEY:
+        logger.error("GROQ_API_KEY is not configured in environment variables")
+        yield "Server configuration error: GROQ_API_KEY is missing in backend environment variables."
+        return
+
     model = settings.GROQ_MODEL
 
     try:

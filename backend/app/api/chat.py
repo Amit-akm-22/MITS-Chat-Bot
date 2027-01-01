@@ -385,15 +385,31 @@ def expand_vague_query(question: str) -> str:
 
 
 
-def _attach_guest_credentials(response: Response, guest_token: Optional[str], conversation_id: Optional[str] = None) -> None:
+def _is_https_request(req: Optional[Request]) -> bool:
+    if req is None:
+        return False
+    forwarded_proto = (req.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    if forwarded_proto == "https":
+        return True
+    return str(getattr(req.url, "scheme", "")).lower() == "https"
+
+
+def _attach_guest_credentials(
+    response: Response,
+    guest_token: Optional[str],
+    conversation_id: Optional[str] = None,
+    req: Optional[Request] = None,
+) -> None:
     """Attach server-signed guest ownership token cookie and headers when issued."""
+    is_https = _is_https_request(req)
     if guest_token:
         response.set_cookie(
             key=GUEST_COOKIE_NAME,
             value=guest_token,
             max_age=settings.GUEST_IDENTITY_TTL_SECONDS,
             httponly=True,
-            samesite="lax",
+            secure=is_https,
+            samesite="none" if is_https else "lax",
             path="/",
         )
         response.headers["X-Guest-Token"] = guest_token
@@ -447,7 +463,7 @@ async def create_conversation_endpoint(
     db.add(conv)
     await db.flush()
     await db.refresh(conv)
-    _attach_guest_credentials(resp, new_guest_token, conv.id)
+    _attach_guest_credentials(resp, new_guest_token, conv.id, req=req)
     return ConversationDetailResponse(
         conversation=_serialize_conversation_summary(conv),
         messages=[],
@@ -661,7 +677,7 @@ async def chat(
         greeting_resolver=get_generic_response,
         guest_token=new_guest_token,
     )
-    _attach_guest_credentials(resp, new_guest_token, conv.id)
+    _attach_guest_credentials(resp, new_guest_token, conv.id, req=req)
     return response_payload
 
 
@@ -755,7 +771,7 @@ async def chat_stream(
             "X-Conversation-Id": conv_id,
         },
     )
-    _attach_guest_credentials(stream_resp, new_guest_token, conv_id)
+    _attach_guest_credentials(stream_resp, new_guest_token, conv_id, req=req)
     return stream_resp
 
 

@@ -82,9 +82,13 @@ async def ingest_document(
         return 0
     logger.info(f"Split {filename} into {len(chunks)} semantic chunks")
 
-    # Step 4: Generate embeddings
-    embeddings = await generate_embeddings_batch(chunks)
-    logger.info(f"Generated {len(embeddings)} embeddings for {filename}")
+    # Step 4: Generate embeddings (fall back cleanly to keyword/metadata indexing if Ollama offline)
+    try:
+        embeddings = await generate_embeddings_batch(chunks)
+        logger.info(f"Generated {len(embeddings)} embeddings for {filename}")
+    except Exception as emb_err:
+        logger.warning(f"Ollama embeddings unavailable during ingest of {filename} ({emb_err}) — indexing without vectors")
+        embeddings = None
 
     # Step 5: Store in pgvector
     store = get_pgvector_store()
@@ -329,8 +333,12 @@ async def ingest_markdown_file(
         return 0
     logger.info(f"Split curated knowledge '{filename}' into {len(chunks)} chunks")
 
-    # 2. Embed all chunks
-    embeddings = await generate_embeddings_batch(chunks)
+    # 2. Embed all chunks (fall back cleanly to keyword/metadata indexing if Ollama offline)
+    try:
+        embeddings = await generate_embeddings_batch(chunks)
+    except Exception as emb_err:
+        logger.warning(f"Ollama embeddings unavailable during golden ingest '{filename}' ({emb_err}) — indexing text without vectors")
+        embeddings = None
 
     # 3. Create document record (trust = 1.0 — manually verified)
     store = get_pgvector_store()
@@ -430,6 +438,7 @@ async def seed_golden_knowledge_from_files(
     endpoint, the seed script, and the full-ingest orchestrator.
     """
     root = Path(project_root) if project_root else _project_root()
+    bundled_seed_dir = Path(__file__).resolve().parent.parent.parent / "data" / "seed"
 
     if not force:
         existing = await db.execute(
@@ -442,14 +451,22 @@ async def seed_golden_knowledge_from_files(
             return 0
 
     seeded = 0
-    md = faq_csv_to_markdown(root / "mits_faqs.csv")
-    if md:
-        seeded += await ingest_markdown_file(
-            db, md, "MITS_Verified_FAQ_Knowledge_Base.md",
-            source="seed_faqs_csv", category="faq",
-        )
-    golden_md = root / "data" / "golden_knowledge.md"
-    if golden_md.exists():
+    faq_candidates = [root / "mits_faqs.csv", bundled_seed_dir / "mits_faqs.csv"]
+    faq_path = next((p for p in faq_candidates if p.exists()), None)
+    if faq_path is not None:
+        md = faq_csv_to_markdown(faq_path)
+        if md:
+            seeded += await ingest_markdown_file(
+                db, md, "MITS_Verified_FAQ_Knowledge_Base.md",
+                source="seed_faqs_csv", category="faq",
+            )
+
+    golden_candidates = [
+        root / "data" / "golden_knowledge.md",
+        bundled_seed_dir / "golden_knowledge.md",
+    ]
+    golden_md = next((p for p in golden_candidates if p.exists()), None)
+    if golden_md is not None:
         seeded += await ingest_markdown_file(
             db, golden_md.read_text(encoding="utf-8"), "MITS_Golden_Knowledge_Base.md",
             source="golden_knowledge_md", category="general",
