@@ -130,7 +130,7 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
       {isOpen && (
         <motion.div
           key="portals-backdrop"
-          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/75 backdrop-blur-md"
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-2.5 sm:p-6 bg-black/75 backdrop-blur-md"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -138,7 +138,7 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
           onClick={onClose}
         >
           <motion.div
-        className="relative w-full max-w-3xl bg-[#0c0d16] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[90vh]"
+        className="relative w-full max-w-3xl bg-[#0c0d16] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col max-h-[92dvh]"
         initial={{ opacity: 0, scale: 0.95, y: 16 }}
         animate={{ opacity: 1, scale: 1, y: 0 }}
         exit={{ opacity: 0, scale: 0.95, y: 16 }}
@@ -149,19 +149,19 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
         <div className="absolute top-0 left-1/4 right-1/4 h-[1px] bg-gradient-to-r from-transparent via-violet-500 to-transparent opacity-80" />
 
         {/* Modal Header */}
-        <div className="flex items-center justify-between px-6 py-5 border-b border-white/10 bg-white/[0.02]">
-          <div className="flex items-center gap-3">
-            <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shadow-inner">
-              <Building2 className="w-5 h-5 text-violet-400" />
+        <div className="flex items-center justify-between px-4 py-3.5 sm:px-6 sm:py-5 border-b border-white/10 bg-white/[0.02] gap-2">
+          <div className="flex items-center gap-2.5 sm:gap-3 min-w-0">
+            <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shadow-inner shrink-0">
+              <Building2 className="w-4 h-4 sm:w-5 sm:h-5 text-violet-400" />
             </div>
-            <div>
-              <div className="flex items-center gap-2">
-                <h2 className="text-lg font-bold text-white tracking-tight">Official MITS Platforms</h2>
+            <div className="min-w-0">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">Official MITS Platforms</h2>
                 <span className="text-[10px] font-semibold tracking-wider uppercase px-2 py-0.5 rounded-full bg-violet-500/20 text-violet-300 border border-violet-500/30">
                   Student Portals
                 </span>
               </div>
-              <p className="text-xs text-white/50">
+              <p className="text-[11px] sm:text-xs text-white/50 truncate">
                 Direct access to Madhav Institute of Technology & Science online student services
               </p>
             </div>
@@ -169,7 +169,7 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
           <button
             type="button"
             onClick={onClose}
-            className="w-8 h-8 rounded-lg flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors"
+            className="w-8 h-8 rounded-lg flex items-center justify-center text-white/50 hover:text-white hover:bg-white/10 transition-colors shrink-0"
             title="Close"
           >
             <X className="w-5 h-5" />
@@ -177,22 +177,21 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
         </div>
 
         {/* Search Bar */}
-        <div className="px-6 py-3 border-b border-white/5 bg-white/[0.01]">
+        <div className="px-4 py-2.5 sm:px-6 sm:py-3 border-b border-white/5 bg-white/[0.01]">
           <div className="relative">
             <Search className="w-4 h-4 text-white/40 absolute left-3 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="Search platform (e.g. IMS, Moodle, Results, Placements, Library)..."
+              placeholder="Search platform (IMS, Moodle, Results, Library)..."
               className="w-full pl-9 pr-4 py-2 bg-white/[0.04] border border-white/10 rounded-xl text-sm text-white placeholder-white/40 focus:outline-none focus:border-violet-500/60 focus:bg-white/[0.06] transition-all"
-              autoFocus
             />
           </div>
         </div>
 
         {/* Portals Grid */}
-        <div className="p-6 overflow-y-auto space-y-3 flex-1 custom-scrollbar">
+        <div className="p-4 sm:p-6 overflow-y-auto space-y-3 flex-1 custom-scrollbar">
           {filtered.length === 0 ? (
             <div className="text-center py-12 text-white/40 text-sm">
               No official portals matched &ldquo;{query}&rdquo;
@@ -246,9 +245,9 @@ export function MitsPortalsModal({ isOpen, onClose }: MitsPortalsModalProps) {
         </div>
 
         {/* Modal Footer */}
-        <div className="px-6 py-3.5 border-t border-white/10 bg-white/[0.02] flex items-center justify-between text-xs text-white/50">
+        <div className="px-4 py-3 sm:px-6 sm:py-3.5 border-t border-white/10 bg-white/[0.02] flex flex-col sm:flex-row items-stretch sm:items-center justify-between gap-2 text-xs text-white/50">
           <div className="flex items-center gap-2">
-            <ShieldCheck className="w-4 h-4 text-emerald-400" />
+            <ShieldCheck className="w-4 h-4 text-emerald-400 shrink-0" />
             <span>Official URLs of Madhav Institute of Technology & Science</span>
           </div>
           <button

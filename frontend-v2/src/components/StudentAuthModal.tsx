@@ -96,6 +96,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
 
           // Safe: gisContainerRef has no React children — Google fully owns it
           gisContainerRef.current.innerHTML = "";
+          const buttonWidth = String(Math.min(320, Math.max(220, window.innerWidth - 88)));
           // @ts-expect-error window.google is injected
           window.google.accounts.id.renderButton(gisContainerRef.current, {
             type: "standard",
@@ -104,7 +105,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
             text: "continue_with",
             shape: "pill",
             logo_alignment: "left",
-            width: "320",
+            width: buttonWidth,
           });
           setGisReady(true);
         } catch (e) {
@@ -153,7 +154,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
       {isOpen && (
         <motion.div
           key="student-auth-backdrop"
-          className="fixed inset-0 z-[9999] flex items-center justify-center p-4 sm:p-6 bg-black/80 backdrop-blur-md"
+          className="fixed inset-0 z-[9999] flex items-center justify-center p-3 sm:p-6 bg-black/80 backdrop-blur-md"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -161,7 +162,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
           onClick={onClose}
         >
           <motion.div
-            className="relative w-full max-w-md bg-[#0c0d16] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
+            className="relative w-full max-w-md max-h-[92dvh] bg-[#0c0d16] border border-white/10 rounded-2xl shadow-2xl overflow-hidden flex flex-col"
             initial={{ opacity: 0, scale: 0.95, y: 16 }}
             animate={{ opacity: 1, scale: 1, y: 0 }}
             exit={{ opacity: 0, scale: 0.95, y: 16 }}
@@ -172,13 +173,13 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
             <div className="absolute top-0 left-0 right-0 h-1 bg-gradient-to-r from-violet-600 via-indigo-500 to-purple-500" />
 
             {/* Header */}
-            <div className="flex items-center justify-between px-6 pt-6 pb-4">
+            <div className="flex items-center justify-between px-4 sm:px-6 pt-5 pb-3 shrink-0">
               <div className="flex items-center gap-3">
-                <div className="w-10 h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shadow-lg shadow-violet-950/40">
+                <div className="w-9 h-9 sm:w-10 sm:h-10 rounded-xl bg-violet-600/20 border border-violet-500/30 flex items-center justify-center shadow-lg shadow-violet-950/40 shrink-0">
                   <GraduationCap className="w-5 h-5 text-violet-300" />
                 </div>
                 <div>
-                  <h2 className="text-lg font-bold text-white tracking-tight">Student Sign In</h2>
+                  <h2 className="text-base sm:text-lg font-bold text-white tracking-tight">Student Sign In</h2>
                   <p className="text-xs text-white/50">MITS AI Assistant</p>
                 </div>
               </div>
@@ -192,7 +193,7 @@ export function StudentAuthModal({ isOpen, onClose, onLoginSuccess }: StudentAut
             </div>
 
             {/* Content Body */}
-            <div className="px-6 py-2 space-y-4">
+            <div className="px-4 sm:px-6 py-2 space-y-3.5 overflow-y-auto">
               {/* Main User Value Callout */}
               <div className="p-3.5 rounded-xl bg-violet-600/[0.08] border border-violet-500/20 text-xs text-white/80 leading-relaxed">
                 <div className="font-semibold text-violet-300 flex items-center gap-1.5 mb-1 text-sm">

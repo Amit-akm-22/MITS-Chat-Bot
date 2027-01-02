@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network, Award, TrendingUp, Menu } from "lucide-react";
+import { LayoutDashboard, FileText, Database, ShieldAlert, LogOut, User, Bell, Activity, MessageSquare, Network, Award, TrendingUp, Menu, X } from "lucide-react";
 import { AdminLogin } from "@/components/admin/AdminLogin";
 import { AnalyticsPanel } from "@/components/admin/AnalyticsPanel";
 import { ChatHistoryPanel } from "@/components/admin/ChatHistoryPanel";
@@ -20,6 +20,7 @@ export default function AdminDashboard() {
   const [activeTab, setActiveTab] = useState<"analytics" | "action_needed" | "chats" | "knowledge" | "graph" | "faqs" | "ragas" | "rl_audit" | "sandbox" | "langfuse">("analytics");
   const [notifOpen, setNotifOpen] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
   const [alerts, setAlerts] = useState<Array<{ id: string; user_identifier: string; intent: string; rating: number; feedback_text?: string | null; cache_evicted: boolean }>>([]);
 
   useEffect(() => {
@@ -92,10 +93,79 @@ export default function AdminDashboard() {
     );
   }
 
+  const adminNavItems = [
+    { id: "analytics" as const, label: "Analytics & Logs", icon: LayoutDashboard, activeCls: "bg-blue-600/10 text-blue-400 border-blue-500/20 shadow-[0_0_15px_rgba(37,99,235,0.1)]", iconCls: "text-blue-400" },
+    { id: "action_needed" as const, label: "Action Needed", icon: ShieldAlert, activeCls: "bg-red-600/10 text-red-500 border-red-500/20 shadow-[0_0_15px_rgba(239,68,68,0.1)]", iconCls: "text-red-500" },
+    { id: "chats" as const, label: "Chat History", icon: MessageSquare, activeCls: "bg-purple-600/10 text-purple-400 border-purple-500/20 shadow-[0_0_15px_rgba(147,51,234,0.1)]", iconCls: "text-purple-400" },
+    { id: "knowledge" as const, label: "Knowledge Base", icon: Database, activeCls: "bg-indigo-600/10 text-indigo-400 border-indigo-500/20 shadow-[0_0_15px_rgba(79,70,229,0.1)]", iconCls: "text-indigo-400" },
+    { id: "graph" as const, label: "Knowledge Graph", icon: Network, activeCls: "bg-teal-600/10 text-teal-400 border-teal-500/20 shadow-[0_0_15px_rgba(20,184,166,0.1)]", iconCls: "text-teal-400" },
+    { id: "ragas" as const, label: "RAGAS Analytics", icon: Award, activeCls: "bg-indigo-600/10 text-indigo-400 border-indigo-500/20 shadow-[0_0_15px_rgba(99,102,241,0.1)]", iconCls: "text-indigo-400" },
+    { id: "rl_audit" as const, label: "RL Rewards & Audit", icon: TrendingUp, activeCls: "bg-violet-600/10 text-violet-400 border-violet-500/20 shadow-[0_0_15px_rgba(139,92,246,0.1)]", iconCls: "text-violet-400" },
+    { id: "faqs" as const, label: "FAQ Manager", icon: FileText, activeCls: "bg-emerald-600/10 text-emerald-400 border-emerald-500/20 shadow-[0_0_15px_rgba(16,185,129,0.1)]", iconCls: "text-emerald-400" },
+    { id: "langfuse" as const, label: "Langfuse", icon: Activity, activeCls: "bg-amber-600/10 text-amber-400 border-amber-500/20 shadow-[0_0_15px_rgba(245,158,11,0.1)]", iconCls: "text-amber-400" },
+    { id: "sandbox" as const, label: "Test AI Sandbox", icon: MessageSquare, activeCls: "bg-cyan-600/10 text-cyan-400 border-cyan-500/20 shadow-[0_0_15px_rgba(6,182,212,0.1)]", iconCls: "text-cyan-400" },
+  ];
+
+  const renderSidebarBody = (showLabels: boolean, isMobile = false) => (
+    <>
+      <div className="px-4 py-4 text-xs font-bold uppercase tracking-wider text-slate-500">
+        {showLabels ? "Main Menu" : "Menu"}
+      </div>
+
+      <nav className="flex-1 px-3 space-y-1.5 overflow-y-auto">
+        {adminNavItems.map((item) => {
+          const Icon = item.icon;
+          const isActive = activeTab === item.id;
+          return (
+            <button
+              key={item.id}
+              onClick={() => {
+                setActiveTab(item.id);
+                if (isMobile) setMobileSidebarOpen(false);
+              }}
+              className={`w-full flex items-center gap-3 px-4 py-3 rounded-xl transition-all duration-300 border ${
+                isActive
+                  ? item.activeCls
+                  : "hover:bg-white/5 hover:text-white border-transparent"
+              }`}
+            >
+              <Icon className={`w-5 h-5 shrink-0 ${isActive ? item.iconCls : "text-slate-400"}`} />
+              {showLabels && <span className="font-semibold text-sm text-left truncate">{item.label}</span>}
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="p-4 mt-auto mb-4 mx-3 bg-white/5 rounded-2xl border border-white/10">
+        <div className="flex items-center gap-3 mb-3">
+          <div className="w-9 h-9 rounded-full bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center border border-slate-600 shrink-0">
+            <User className="w-4 h-4 text-slate-300" />
+          </div>
+          {showLabels && (
+            <div className="overflow-hidden">
+              <p className="text-sm font-semibold text-white truncate">Administrator</p>
+              <p className="text-xs text-emerald-400 font-medium">● Online</p>
+            </div>
+          )}
+        </div>
+        <button
+          onClick={() => {
+            if (isMobile) setMobileSidebarOpen(false);
+            handleLogout(false);
+          }}
+          className="w-full flex items-center justify-center gap-2 px-3 py-2.5 bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 rounded-xl transition-all duration-300 font-medium text-sm"
+        >
+          <LogOut className="w-4 h-4 shrink-0" />
+          {showLabels && <span>Secure Logout</span>}
+        </button>
+      </div>
+    </>
+  );
+
   return (
     <div className="min-h-screen bg-[#f8fafc] flex font-sans text-slate-900">
-      {/* Sidebar */}
-      <aside className={`${sidebarOpen ? "w-72" : "w-20"} bg-[#0f172a] text-slate-300 flex flex-col h-screen sticky top-0 shadow-2xl z-20 shrink-0 overflow-hidden transition-all duration-200`}>
+      {/* Desktop Sidebar */}
+      <aside className={`hidden md:flex ${sidebarOpen ? "w-72" : "w-20"} bg-[#0f172a] text-slate-300 flex-col h-screen sticky top-0 shadow-2xl z-20 shrink-0 overflow-hidden transition-all duration-200`}>
         <div className="p-5 flex items-center justify-between gap-2 text-white border-b border-white/10 bg-white/5 backdrop-blur-md">
           {sidebarOpen && (
             <div className="flex items-center gap-3">
@@ -116,150 +186,57 @@ export default function AdminDashboard() {
             <Menu className="w-5 h-5" />
           </button>
         </div>
+        {renderSidebarBody(sidebarOpen, false)}
+      </aside>
 
-          <div className="px-4 py-6 text-xs font-bold uppercase tracking-wider text-slate-500">
-            Main Menu
-          </div>
-
-          <nav className="flex-1 px-3 space-y-2 overflow-y-auto">
-            <button
-              onClick={() => setActiveTab("analytics")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "analytics"
-                ? "bg-blue-600/10 text-blue-400 border border-blue-500/20 shadow-[0_0_15px_rgba(37,99,235,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <LayoutDashboard className={`w-5 h-5 ${activeTab === "analytics" ? "text-blue-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Analytics & Logs</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("action_needed")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "action_needed"
-                ? "bg-red-600/10 text-red-500 border border-red-500/20 shadow-[0_0_15px_rgba(239,68,68,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <ShieldAlert className={`w-5 h-5 ${activeTab === "action_needed" ? "text-red-500" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Action Needed</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("chats")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "chats"
-                ? "bg-purple-600/10 text-purple-400 border border-purple-500/20 shadow-[0_0_15px_rgba(147,51,234,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <MessageSquare className={`w-5 h-5 ${activeTab === "chats" ? "text-purple-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Chat History</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("knowledge")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "knowledge"
-                ? "bg-indigo-600/10 text-indigo-400 border border-indigo-500/20 shadow-[0_0_15px_rgba(79,70,229,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <Database className={`w-5 h-5 ${activeTab === "knowledge" ? "text-indigo-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Knowledge Base</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("graph")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "graph"
-                ? "bg-teal-600/10 text-teal-400 border border-teal-500/20 shadow-[0_0_15px_rgba(20,184,166,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <Network className={`w-5 h-5 ${activeTab === "graph" ? "text-teal-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Knowledge Graph</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("ragas")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "ragas"
-                ? "bg-indigo-600/10 text-indigo-400 border border-indigo-500/20 shadow-[0_0_15px_rgba(99,102,241,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <Award className={`w-5 h-5 ${activeTab === "ragas" ? "text-indigo-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">RAGAS Analytics</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("rl_audit")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "rl_audit"
-                ? "bg-violet-600/10 text-violet-400 border border-violet-500/20 shadow-[0_0_15px_rgba(139,92,246,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <TrendingUp className={`w-5 h-5 ${activeTab === "rl_audit" ? "text-violet-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">RL Rewards &amp; Audit</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("faqs")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "faqs"
-                ? "bg-emerald-600/10 text-emerald-400 border border-emerald-500/20 shadow-[0_0_15px_rgba(16,185,129,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <FileText className={`w-5 h-5 ${activeTab === "faqs" ? "text-emerald-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">FAQ Manager</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("langfuse")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "langfuse"
-                ? "bg-amber-600/10 text-amber-400 border border-amber-500/20 shadow-[0_0_15px_rgba(245,158,11,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <Activity className={`w-5 h-5 ${activeTab === "langfuse" ? "text-amber-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Langfuse</span>}
-            </button>
-
-            <button
-              onClick={() => setActiveTab("sandbox")}
-              className={`w-full flex items-center gap-3 px-4 py-3.5 rounded-xl transition-all duration-300 ${activeTab === "sandbox"
-                ? "bg-cyan-600/10 text-cyan-400 border border-cyan-500/20 shadow-[0_0_15px_rgba(6,182,212,0.1)]"
-                : "hover:bg-white/5 hover:text-white border border-transparent"
-                }`}
-            >
-              <MessageSquare className={`w-5 h-5 ${activeTab === "sandbox" ? "text-cyan-400" : "text-slate-400"}`} />
-              {sidebarOpen && <span className="font-semibold text-sm">Test AI Sandbox</span>}
-            </button>
-          </nav>
-
-          <div className="p-4 mt-auto mb-4 mx-4 bg-white/5 rounded-2xl border border-white/10">
-            <div className="flex items-center gap-3 mb-4">
-              <div className="w-10 h-10 rounded-full bg-gradient-to-br from-slate-700 to-slate-800 flex items-center justify-center border border-slate-600">
-                <User className="w-5 h-5 text-slate-300" />
+      {/* Mobile Slide-Over Sidebar */}
+      {mobileSidebarOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-sm flex md:hidden"
+          onClick={() => setMobileSidebarOpen(false)}
+        >
+          <aside
+            className="w-[82vw] max-w-72 bg-[#0f172a] text-slate-300 flex flex-col h-full shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 flex items-center justify-between gap-2 text-white border-b border-white/10 bg-white/5">
+              <div className="flex items-center gap-2.5">
+                <div className="bg-gradient-to-tr from-blue-600 to-indigo-500 p-2 rounded-xl shadow-lg shadow-blue-500/20">
+                  <ShieldAlert className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h1 className="font-bold text-base tracking-tight">MITS Portal</h1>
+                  <p className="text-[10px] uppercase tracking-widest text-blue-300 font-semibold">Admin System</p>
+                </div>
               </div>
-              <div className="overflow-hidden">
-                <p className="text-sm font-semibold text-white truncate">Administrator</p>
-                <p className="text-xs text-emerald-400 font-medium">● Online</p>
-              </div>
+              <button
+                onClick={() => setMobileSidebarOpen(false)}
+                className="p-2 rounded-lg text-slate-400 hover:text-white hover:bg-white/10"
+                aria-label="Close navigation"
+              >
+                <X className="w-5 h-5" />
+              </button>
             </div>
-            <button
-              onClick={() => handleLogout(false)}
-              className="w-full flex items-center justify-center gap-2 px-4 py-2.5 bg-red-500/10 text-red-400 hover:bg-red-500 hover:text-white border border-red-500/20 rounded-xl transition-all duration-300 font-medium text-sm"
-            >
-              <LogOut className="w-4 h-4 shrink-0" />
-              {sidebarOpen && <span>Secure Logout</span>}
-            </button>
-          </div>
-        </aside>
+            {renderSidebarBody(true, true)}
+          </aside>
+        </div>
+      )}
 
       {/* Main Content Area */}
-      <main className="flex-1 flex flex-col min-h-screen overflow-x-hidden">
+      <main className="flex-1 flex flex-col min-h-screen min-w-0 overflow-x-hidden">
         {/* Top Header */}
-        <header className="h-20 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between px-8 sticky top-0 z-40 shrink-0 shadow-sm">
-          <div className="flex items-center gap-4">
-            <div>
-              <h2 className="text-xl font-bold text-slate-800 tracking-tight">
+        <header className="min-h-[64px] md:h-20 bg-white/95 backdrop-blur-md border-b border-slate-200 flex items-center justify-between gap-3 px-4 py-2.5 md:px-8 sticky top-0 z-40 shrink-0 shadow-sm">
+          <div className="flex items-center gap-3 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileSidebarOpen(true)}
+              className="md:hidden p-2 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 shrink-0"
+              aria-label="Open admin menu"
+            >
+              <Menu className="w-5 h-5" />
+            </button>
+            <div className="min-w-0">
+              <h2 className="text-base sm:text-xl font-bold text-slate-800 tracking-tight truncate">
                 {activeTab === "analytics" && "Analytics Overview"}
                 {activeTab === "action_needed" && "Failed Queries (Self-Healing AI)"}
                 {activeTab === "chats" && "Complete Chat History"}
@@ -271,12 +248,12 @@ export default function AdminDashboard() {
                 {activeTab === "sandbox" && "Test AI Sandbox"}
                 {activeTab === "langfuse" && "Langfuse Analytics"}
               </h2>
-              <p className="text-sm text-slate-500 font-medium mt-0.5">
+              <p className="text-xs sm:text-sm text-slate-500 font-medium mt-0.5 truncate">
                 Manage and monitor the MITS AI ecosystem.
               </p>
             </div>
           </div>
-          <div className="flex items-center gap-4 relative">
+          <div className="flex items-center gap-3 relative shrink-0">
             <button
               onClick={async () => {
                 const next = !notifOpen;
@@ -301,7 +278,7 @@ export default function AdminDashboard() {
               <span className={`absolute top-2 right-2.5 w-2 h-2 rounded-full border-2 border-white ${alerts.length > 0 ? "bg-rose-500" : "bg-blue-500"}`}></span>
             </button>
             {notifOpen && (
-              <div className="absolute right-0 top-12 w-80 bg-white border border-slate-200 rounded-xl shadow-2xl z-[100] overflow-hidden">
+              <div className="absolute right-0 top-12 w-[calc(100vw-2rem)] sm:w-80 bg-white border border-slate-200 rounded-xl shadow-2xl z-[100] overflow-hidden">
                 <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between">
                   <span className="text-xs font-bold text-slate-800 uppercase">Recent RL Alerts</span>
                 </div>
@@ -331,7 +308,7 @@ export default function AdminDashboard() {
         </header>
 
         {/* Scrollable Content */}
-        <div className="flex-1 overflow-y-auto p-8 relative">
+        <div className="flex-1 overflow-y-auto p-3.5 sm:p-6 md:p-8 relative">
           <div className="absolute top-0 left-0 w-full h-64 bg-gradient-to-b from-blue-50 to-transparent pointer-events-none" />
           <div className="max-w-7xl mx-auto relative z-10">
             <div className="animate-in fade-in slide-in-from-bottom-4 duration-500">

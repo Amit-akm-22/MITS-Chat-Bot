@@ -109,7 +109,7 @@ export function ChatHistoryDrawer({
           onClick={onClose}
         >
           <motion.div
-            className="w-full max-w-md h-full bg-[#0c0d16] border-l border-white/10 shadow-2xl flex flex-col"
+            className="w-[90vw] sm:w-full max-w-md h-full bg-[#0c0d16] border-l border-white/10 shadow-2xl flex flex-col"
             initial={{ x: "100%" }}
             animate={{ x: 0 }}
             exit={{ x: "100%" }}
@@ -117,7 +117,7 @@ export function ChatHistoryDrawer({
             onClick={(e) => e.stopPropagation()}
           >
         {/* Drawer Header */}
-        <div className="flex items-center justify-between px-5 py-4 border-b border-white/10 bg-white/[0.02]">
+        <div className="flex items-center justify-between px-4 py-3.5 sm:px-5 sm:py-4 border-b border-white/10 bg-white/[0.02]">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-lg bg-violet-600/20 border border-violet-500/30 flex items-center justify-center">
               <Clock className="w-4 h-4 text-violet-300" />
@@ -315,7 +315,7 @@ export function ChatHistoryDrawer({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
+                  <div className="flex items-center gap-1 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition-opacity shrink-0">
                     {isEditing ? (
                       <button
                         type="button"

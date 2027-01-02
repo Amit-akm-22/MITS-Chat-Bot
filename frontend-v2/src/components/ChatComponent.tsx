@@ -1,12 +1,13 @@
 "use client";
 
 import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
+import { createPortal } from "react-dom";
 import {
   Send, User, Bot, Loader2, Command, MonitorIcon, Sparkles,
   Code, Mic, MicOff, Volume2, VolumeX, GraduationCap,
   ChevronRight, Zap, BookOpen, BriefcaseBusiness, MessageSquare,
   Clock, Plus, ExternalLink, LogOut, Building2, ChevronDown, CheckCircle2,
-  ShieldCheck, AlertCircle, Link2, Unlink, FileText, X
+  ShieldCheck, AlertCircle, Link2, Unlink, FileText, X, Menu
 } from "lucide-react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -208,6 +209,7 @@ export function ChatComponent() {
   const [isPortalsOpen, setIsPortalsOpen] = useState(false);
   const [isHistoryOpen, setIsHistoryOpen] = useState(false);
   const [isStudentMenuOpen, setIsStudentMenuOpen] = useState(false);
+  const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [savedConversations, setSavedConversations] = useState<SavedConversation[]>([]);
   const [mounted, setMounted] = useState(false);
   const studentMenuRef = useRef<HTMLDivElement>(null);
@@ -238,7 +240,7 @@ export function ChatComponent() {
   const synthRef = useRef<SpeechSynthesis | null>(null);
   const commandPaletteRef = useRef<HTMLDivElement>(null);
 
-  const { textareaRef, adjustHeight } = useAutoResizeTextarea({ minHeight: 52, maxHeight: 180 });
+  const { textareaRef, adjustHeight } = useAutoResizeTextarea({ minHeight: 36, maxHeight: 112 });
 
   const mapDetailMessages = useCallback((detailMsgs: ChatMessageDto[]): Message[] => {
     const out: Message[] = [];
@@ -1160,10 +1162,10 @@ export function ChatComponent() {
             </div>
           </div>
 
-          {/* Header Action Controls */}
-          <div className="zen-header-actions">
+          {/* Header Action Controls (Desktop) */}
+          <div className="zen-header-actions hidden sm:flex">
             {/* Status indicator */}
-            <div className="zen-header-badge hidden sm:flex">
+            <div className="zen-header-badge">
               <span className="zen-badge-dot" />
               <span>Online</span>
             </div>
@@ -1176,7 +1178,7 @@ export function ChatComponent() {
               title="Start a new conversation"
             >
               <Plus className="w-3.5 h-3.5 text-violet-400" />
-              <span className="hidden sm:inline">New Chat</span>
+              <span>New Chat</span>
             </button>
 
             {/* MITS Portals Button */}
@@ -1227,7 +1229,7 @@ export function ChatComponent() {
                       {studentUser.name?.charAt(0).toUpperCase() || "S"}
                     </div>
                   )}
-                  <span className="max-w-[70px] sm:max-w-[110px] truncate text-xs font-semibold">
+                  <span className="max-w-[110px] truncate text-xs font-semibold">
                     {studentUser.name?.split(" ")[0]}
                   </span>
                   <ChevronDown className="w-3 h-3 text-white/50" />
@@ -1360,6 +1362,55 @@ export function ChatComponent() {
                 <span>Student Sign In</span>
               </button>
             )}
+          </div>
+
+          {/* Mobile Header Controls (< 640px) */}
+          <div className="flex sm:hidden items-center gap-1.5 shrink-0">
+            <button
+              type="button"
+              onClick={handleStartNewChat}
+              className="zen-header-btn !px-2 !py-1.5"
+              title="New Chat"
+              aria-label="New Chat"
+            >
+              <Plus className="w-4 h-4 text-violet-400" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsHistoryOpen(true)}
+              className={cn("zen-header-btn !px-2 !py-1.5", isHistoryOpen && "zen-header-btn--active")}
+              title="Chat History"
+              aria-label="Chat History"
+            >
+              <Clock className="w-4 h-4 text-violet-400" />
+              {savedConversations.length > 0 && (
+                <span className="px-1 rounded-full bg-violet-500/30 text-violet-200 text-[9px] font-bold">
+                  {savedConversations.length}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsMobileMenuOpen(true)}
+              className="zen-header-btn !px-2.5 !py-1.5"
+              title="Menu"
+              aria-label="Open menu"
+            >
+              {studentUser ? (
+                studentUser.picture ? (
+                  <img
+                    src={studentUser.picture}
+                    alt={studentUser.name}
+                    className="w-4 h-4 rounded-full object-cover border border-violet-400/60"
+                  />
+                ) : (
+                  <span className="w-4 h-4 rounded-full bg-violet-500/30 text-[9px] font-bold flex items-center justify-center text-violet-200">
+                    {studentUser.name?.charAt(0).toUpperCase() || "S"}
+                  </span>
+                )
+              ) : null}
+              <Menu className="w-4 h-4 text-white/80" />
+            </button>
           </div>
         </div>
       </header>
@@ -1655,7 +1706,7 @@ export function ChatComponent() {
                 onKeyDown={handleKeyDown}
                 onFocus={() => setInputFocused(true)}
                 onBlur={() => setInputFocused(false)}
-                placeholder="Ask about MITS admissions, placements, or courses… (no login required)"
+                placeholder="Ask anything about MITS Gwalior…"
                 className="zen-textarea"
                 style={{ overflow: "hidden" }}
                 rows={1}
@@ -1710,10 +1761,10 @@ export function ChatComponent() {
                 whileTap={value.trim() && !isTyping ? { scale: 0.96 } : {}}
               >
                 {isTyping
-                  ? <Loader2 className="w-4 h-4 animate-[spin_1.5s_linear_infinite]" />
-                  : <Send className="w-4 h-4" />
+                  ? <Loader2 className="w-3.5 h-3.5 animate-[spin_1.5s_linear_infinite]" />
+                  : <Send className="w-3.5 h-3.5" />
                 }
-                <span className="text-sm font-semibold">{isTyping ? "Thinking…" : "Send"}</span>
+                <span className="text-xs sm:text-sm font-semibold">{isTyping ? "Thinking…" : "Send"}</span>
               </motion.button>
             </div>
           </motion.div>
@@ -1768,6 +1819,208 @@ export function ChatComponent() {
         isLoading={isHistoryLoading}
         error={historyError}
       />
+
+      {/* Mobile Slide-Over Menu Drawer (< 640px) */}
+      {mounted &&
+        createPortal(
+          <AnimatePresence>
+            {isMobileMenuOpen && (
+              <motion.div
+                key="mobile-nav-backdrop"
+                className="fixed inset-0 z-[9998] bg-black/75 backdrop-blur-sm flex justify-end sm:hidden"
+                initial={{ opacity: 0 }}
+                animate={{ opacity: 1 }}
+                exit={{ opacity: 0 }}
+                transition={{ duration: 0.18 }}
+                onClick={() => setIsMobileMenuOpen(false)}
+              >
+                <motion.div
+                  className="w-[84vw] max-w-[320px] h-full bg-[#0c0d16] border-l border-white/10 shadow-2xl flex flex-col text-white"
+                  initial={{ x: "100%" }}
+                  animate={{ x: 0 }}
+                  exit={{ x: "100%" }}
+                  transition={{ type: "spring", damping: 28, stiffness: 280 }}
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-center justify-between px-4 py-3.5 border-b border-white/10 bg-white/[0.02]">
+                    <div className="flex items-center gap-2.5">
+                      <div className="zen-logo-icon">
+                        <Sparkles className="w-4 h-4 text-violet-300" />
+                      </div>
+                      <div>
+                        <div className="text-sm font-bold text-white leading-tight">MITS Chat Bot</div>
+                        <div className="flex items-center gap-1.5 text-[11px] text-emerald-400">
+                          <span className="zen-badge-dot" />
+                          <span>Online</span>
+                        </div>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsMobileMenuOpen(false)}
+                      className="w-8 h-8 rounded-lg flex items-center justify-center text-white/60 hover:text-white hover:bg-white/10"
+                      aria-label="Close menu"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+
+                  <div className="flex-1 overflow-y-auto p-4 space-y-3">
+                    {studentUser ? (
+                      <div className="p-3 rounded-xl bg-white/[0.04] border border-white/10 space-y-2.5">
+                        <div className="flex items-center gap-2.5 min-w-0">
+                          {studentUser.picture ? (
+                            <img
+                              src={studentUser.picture}
+                              alt={studentUser.name}
+                              className="w-9 h-9 rounded-full object-cover border border-violet-400/50 shrink-0"
+                            />
+                          ) : (
+                            <div className="w-9 h-9 rounded-full bg-violet-500/30 text-xs font-bold flex items-center justify-center text-violet-200 shrink-0">
+                              {studentUser.name?.charAt(0).toUpperCase() || "S"}
+                            </div>
+                          )}
+                          <div className="min-w-0">
+                            <div className="text-xs font-semibold text-white truncate">{studentUser.name}</div>
+                            <div className="text-[11px] text-white/45 truncate">{studentUser.email}</div>
+                          </div>
+                        </div>
+
+                        <div className="p-2.5 rounded-lg bg-black/30 border border-white/10 space-y-2">
+                          <div className="flex items-center justify-between text-xs">
+                            <span className="font-semibold flex items-center gap-1.5">
+                              <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
+                              MITS NbN Portal
+                            </span>
+                            <span
+                              className={cn(
+                                "text-[10px] px-1.5 py-0.5 rounded-full font-medium",
+                                nbnStatus?.isLinked
+                                  ? "bg-emerald-500/20 text-emerald-300"
+                                  : "bg-amber-500/20 text-amber-300"
+                              )}
+                            >
+                              {nbnStatus?.isLinked ? "Linked" : "Not Linked"}
+                            </span>
+                          </div>
+                          {nbnStatus?.isLinked ? (
+                            <button
+                              type="button"
+                              disabled={nbnLoading}
+                              onClick={() => {
+                                setIsMobileMenuOpen(false);
+                                handleDisconnectNbn();
+                              }}
+                              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-rose-500/15 text-rose-300 border border-rose-500/30 text-xs font-medium"
+                            >
+                              <Unlink className="w-3.5 h-3.5" />
+                              <span>Disconnect NbN Portal</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={nbnLoading}
+                              onClick={() => {
+                                setIsMobileMenuOpen(false);
+                                handleConnectNbn();
+                              }}
+                              className="w-full flex items-center justify-center gap-1.5 py-1.5 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-xs font-medium"
+                            >
+                              <Link2 className="w-3.5 h-3.5" />
+                              <span>Connect NbN Portal</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMobileMenuOpen(false);
+                          setIsAuthModalOpen(true);
+                        }}
+                        className="w-full flex items-center justify-center gap-2 py-2.5 px-3 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 text-white text-xs font-semibold shadow-lg shadow-violet-950/40"
+                      >
+                        <GraduationCap className="w-4 h-4" />
+                        <span>Student Sign In</span>
+                      </button>
+                    )}
+
+                    <div className="space-y-1.5 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMobileMenuOpen(false);
+                          handleStartNewChat();
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 text-xs font-medium text-white/90"
+                      >
+                        <Plus className="w-4 h-4 text-violet-400" />
+                        <span>New Chat</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMobileMenuOpen(false);
+                          setIsHistoryOpen(true);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 text-xs font-medium text-white/90"
+                      >
+                        <Clock className="w-4 h-4 text-violet-400" />
+                        <span>Saved History</span>
+                        {savedConversations.length > 0 && (
+                          <span className="ml-auto px-1.5 py-0.5 rounded-full bg-violet-500/30 text-violet-200 text-[10px] font-bold">
+                            {savedConversations.length}
+                          </span>
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMobileMenuOpen(false);
+                          setIsPortalsOpen(true);
+                        }}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 text-xs font-medium text-white/90"
+                      >
+                        <Building2 className="w-4 h-4 text-violet-400" />
+                        <span>MITS Portals</span>
+                        <ExternalLink className="w-3.5 h-3.5 ml-auto opacity-50" />
+                      </button>
+
+                      <a
+                        href="/developer"
+                        onClick={() => setIsMobileMenuOpen(false)}
+                        className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl bg-white/[0.03] hover:bg-white/[0.07] border border-white/10 text-xs font-medium text-white/90"
+                      >
+                        <Code className="w-4 h-4 text-violet-400" />
+                        <span>About Developer</span>
+                      </a>
+                    </div>
+                  </div>
+
+                  {studentUser && (
+                    <div className="p-4 border-t border-white/10">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsMobileMenuOpen(false);
+                          handleStudentLogout();
+                        }}
+                        className="w-full flex items-center justify-center gap-2 py-2 rounded-xl bg-rose-500/10 text-rose-300 border border-rose-500/20 text-xs font-medium"
+                      >
+                        <LogOut className="w-3.5 h-3.5" />
+                        <span>Sign Out</span>
+                      </button>
+                    </div>
+                  )}
+                </motion.div>
+              </motion.div>
+            )}
+          </AnimatePresence>,
+          document.body
+        )}
     </div>
   );
 }

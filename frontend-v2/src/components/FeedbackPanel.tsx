@@ -88,25 +88,25 @@ export function FeedbackPanel({ chatId, onClose }: FeedbackPanelProps) {
 
   if (stage === "idle") {
     return (
-      <div className="mt-3 flex items-center gap-2">
-        <span className="text-xs text-white/50 mr-1">Was this helpful?</span>
+      <div className="mt-1 flex flex-wrap items-center gap-1.5 sm:gap-2">
+        <span className="text-[11px] sm:text-xs text-white/50 mr-0.5 whitespace-nowrap">Was this helpful?</span>
         <button
           onClick={() => handleQuickFeedback(true)}
           title="Yes, helpful"
-          className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white/60 hover:bg-emerald-500/20 hover:text-emerald-400 border border-white/10 hover:border-emerald-500/50 transition-all"
+          className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-white/60 hover:bg-emerald-500/20 hover:text-emerald-400 border border-white/10 hover:border-emerald-500/50 transition-all whitespace-nowrap"
         >
           <ThumbsUp className="w-3.5 h-3.5" /> Yes
         </button>
         <button
           onClick={() => handleQuickFeedback(false)}
           title="No, not helpful"
-          className="flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium text-white/60 hover:bg-red-500/20 hover:text-red-400 border border-white/10 hover:border-red-500/50 transition-all"
+          className="flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-white/60 hover:bg-red-500/20 hover:text-red-400 border border-white/10 hover:border-red-500/50 transition-all whitespace-nowrap"
         >
           <ThumbsDown className="w-3.5 h-3.5" /> No
         </button>
         <button
           onClick={() => setStage("rating")}
-          className="ml-1 text-xs text-white/50 hover:text-blue-400 underline transition-colors"
+          className="ml-0.5 text-[11px] sm:text-xs text-white/50 hover:text-blue-400 underline transition-colors whitespace-nowrap"
         >
           Rate in detail
         </button>
@@ -168,10 +168,10 @@ export function FeedbackPanel({ chatId, onClose }: FeedbackPanelProps) {
         {/* Was it solved? */}
         <div className="space-y-2">
           <label className="text-xs font-semibold uppercase tracking-wider text-white/50">Did this resolve your question?</label>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <button
               onClick={() => setWasSolved(true)}
-              className={`flex items-center gap-2 px-3 py-2 rounded-lg text-sm border transition-all font-medium ${
+              className={`flex items-center gap-2 px-3 py-1.5 sm:py-2 rounded-lg text-xs sm:text-sm border transition-all font-medium ${
                 wasSolved === true
                   ? "bg-emerald-500/20 border-emerald-500/50 text-emerald-400"
                   : "border-white/10 text-white/60 hover:bg-white/10"
