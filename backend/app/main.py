@@ -198,6 +198,24 @@ async def _background_warmup(app: FastAPI) -> None:
     logger.info("✅ Background warm-up complete.")
 
 
+async def _keep_alive_loop(target_url: str, interval_seconds: int) -> None:
+    """Periodically ping the public health endpoint so Render stays warm."""
+    import httpx
+
+    sleep_secs = max(60, int(interval_seconds))
+    logger.info(f"🫀 Keep-alive scheduler active: pinging {target_url} every {sleep_secs}s")
+    async with httpx.AsyncClient(timeout=15.0) as client:
+        while True:
+            try:
+                await asyncio.sleep(sleep_secs)
+                resp = await client.get(target_url)
+                logger.debug(f"🫀 Keep-alive ping {target_url} -> {resp.status_code}")
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.debug(f"Keep-alive ping warning for {target_url}: {e}")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     """Startup and shutdown events."""
@@ -212,10 +230,19 @@ async def lifespan(app: FastAPI):
     warmup_task = asyncio.create_task(_background_warmup(app))
     logger.info("⚡ Port bind ready — background DB & warm-up running.")
 
+    keep_alive_task = None
+    keep_alive_url = settings.keep_alive_target_url if settings.KEEP_ALIVE_ENABLED else ""
+    if keep_alive_url:
+        keep_alive_task = asyncio.create_task(
+            _keep_alive_loop(keep_alive_url, settings.KEEP_ALIVE_INTERVAL_SECONDS)
+        )
+
     yield
 
     if not warmup_task.done():
         warmup_task.cancel()
+    if keep_alive_task is not None and not keep_alive_task.done():
+        keep_alive_task.cancel()
 
     logger.info("Shutting down gracefully...")
     pg_pool = getattr(app.state, "pg_pool", None)
@@ -337,6 +364,12 @@ app.include_router(admin.router)
 app.include_router(ragas_admin.router)
 app.include_router(graph_admin.router)
 app.include_router(health.router)
+
+
+@app.api_route("/health", methods=["GET", "HEAD"], tags=["System"])
+async def root_health_ping():
+    """Root health alias for uptime monitors and Render keep-alive checks."""
+    return await health.ping_health()
 
 
 # ── Root endpoint ────────────────────────────────────────

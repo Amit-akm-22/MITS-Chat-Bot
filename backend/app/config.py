@@ -163,6 +163,24 @@ class Settings(BaseSettings):
     CHECKPOINTER_POOL_MIN_SIZE: int = 2
     CHECKPOINTER_POOL_MAX_SIZE: int = 12
 
+    # ── Render Keep-Alive ────────────────────────────────
+    KEEP_ALIVE_ENABLED: bool = True
+    KEEP_ALIVE_INTERVAL_SECONDS: int = 600  # 10 minutes
+    KEEP_ALIVE_URL: str = ""  # Defaults to RENDER_EXTERNAL_URL/api/health/ping on Render
+
+    @property
+    def keep_alive_target_url(self) -> str:
+        """Resolve public keep-alive ping URL when explicitly configured or on Render."""
+        explicit = (self.KEEP_ALIVE_URL or "").strip().rstrip("/")
+        if explicit:
+            if explicit.endswith("/health") or explicit.endswith("/ping"):
+                return explicit
+            return f"{explicit}/api/health/ping"
+        render_external = os.getenv("RENDER_EXTERNAL_URL", "").strip().rstrip("/")
+        if render_external:
+            return f"{render_external}/api/health/ping"
+        return ""
+
     @property
     def cross_encoder_active(self) -> bool:
         """Disable heavy PyTorch CrossEncoder on low-RAM Render containers unless explicitly enabled."""

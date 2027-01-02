@@ -381,6 +381,18 @@ export function ChatComponent() {
     };
   }, [mapDetailMessages, mapSummaryList]);
 
+  // Keep Render backend warm every 10 minutes while a chat tab is actively open
+  useEffect(() => {
+    const KEEP_ALIVE_MS = 10 * 60 * 1000;
+    const pingBackend = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        fetch(getApiUrl("/health/ping"), { method: "GET", cache: "no-store" }).catch(() => {});
+      }
+    };
+    const intervalId = window.setInterval(pingBackend, KEEP_ALIVE_MS);
+    return () => window.clearInterval(intervalId);
+  }, []);
+
   // Close student menu on click outside
   useEffect(() => {
     const handleClickOutside = (e: MouseEvent) => {

@@ -21,6 +21,20 @@ router = APIRouter(prefix="/api/health", tags=["System"])
 START_TIME = time.time()
 
 
+@router.api_route("/ping", methods=["GET", "HEAD"])
+async def ping_health():
+    """Lightweight keep-alive endpoint for Render anti-sleep & uptime monitors.
+
+    Returns 200 OK immediately without waking Groq/Ollama or holding DB sessions.
+    """
+    return {
+        "status": "ok",
+        "service": settings.APP_NAME,
+        "version": settings.APP_VERSION,
+        "uptime_seconds": round(time.time() - START_TIME, 1),
+    }
+
+
 @router.get("/", response_model=HealthResponse)
 @router.get("", response_model=HealthResponse, include_in_schema=False)
 async def check_health(db: AsyncSession = Depends(get_db)):
