@@ -42,6 +42,7 @@
     height: 100%;
     margin: 0;
     padding: 0;
+    overscroll-behavior-y: contain;
   }
 
   body {
@@ -889,6 +890,30 @@
 .zen-footer-credit:hover { color: var(--violet-400); }
 
 /* ── Mobile Responsive Refinements ──────────────────────────────────────── */
+@media (max-width: 767px) {
+  /* Prevent mobile GPU memory spikes / compositor crashes from huge blurs + backdrop filters */
+  .aurora-blob {
+    filter: blur(44px);
+    animation: none;
+    will-change: auto;
+    opacity: 0.65;
+  }
+
+  .zen-header {
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .zen-input-card {
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+  }
+
+  .zen-bubble--bot {
+    contain: layout style;
+  }
+}
+
 @media (max-width: 639px) {
   .zen-header-inner {
     padding: 0 0.75rem;

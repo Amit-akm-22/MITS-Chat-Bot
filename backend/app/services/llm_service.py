@@ -617,11 +617,11 @@ async def generate_response_stream(
 
     try:
         # [GROQ] Open a streaming chat completion with Groq
-        # Max tokens kept <= 750 to respect Groq free tier 1000 OTPM (output tokens per minute).
+        # Allow enough token headroom if Qwen emits brief <think> reasoning before JSON "answer".
         stream = None
         for attempt in range(2):
             try:
-                target_tokens = 750 if attempt == 0 else 500
+                target_tokens = 1500 if attempt == 0 else 900
                 stream = await _groq_client.chat.completions.create(
                     model=model,
                     messages=[
@@ -636,12 +636,12 @@ async def generate_response_stream(
                 break
             except Exception as ge:
                 if "429" in str(ge) and attempt == 0:
-                    logger.warning(f"Groq 429 rate limit hit, retrying in 2s with max_tokens=500: {ge}")
+                    logger.warning(f"Groq 429 rate limit hit, retrying in 2s with max_tokens=900: {ge}")
                     await asyncio.sleep(2)
                     continue
                 raise ge
 
-        # Accumulate buffer to detect and strip the JSON envelope
+        # Accumulate buffer to strip <think> reasoning and JSON envelope before streaming
         buffer = ""
         answer_started = False
         answer_done = False
@@ -654,11 +654,19 @@ async def generate_response_stream(
             if not token:
                 continue
 
-            buffer += token
-
             # Detect when we've entered the "answer" field value
             if not answer_started:
-                answer_match = re.search(r'"answer"\s*:\s*"(.*)', buffer, re.DOTALL)
+                buffer += token
+                buffer = re.sub(r"<think>[\s\S]*?</think>", "", buffer, flags=re.IGNORECASE)
+                # Hold buffering until any open <think> block completes so it never leaks to UI
+                if re.search(r"<think>", buffer, flags=re.IGNORECASE):
+                    continue
+
+                stripped = buffer.lstrip()
+                if not stripped:
+                    continue
+
+                answer_match = re.search(r'"answer"\s*:\s*"(.*)', stripped, re.DOTALL)
                 if answer_match:
                     answer_started = True
                     partial = answer_match.group(1)
@@ -671,11 +679,13 @@ async def generate_response_stream(
                             answer_done = True
                             break
                         else:
+                            prev_backslash = partial.endswith("\\")
                             yield partial
-                # If model outputs plain text with no JSON wrapper, stream it directly
-                elif not buffer.lstrip().startswith("{") and len(buffer) > 40:
+                # If model outputs plain text with no JSON/code-fence wrapper, stream it directly
+                elif not stripped.startswith("{") and not stripped.startswith("```") and len(stripped) > 40:
                     answer_started = True
-                    yield buffer
+                    prev_backslash = stripped.endswith("\\")
+                    yield stripped
                     buffer = ""
             else:
                 # Inside the answer field — check for unescaped closing quote,

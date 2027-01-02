@@ -1,9 +1,9 @@
 "use client";
 
-import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from "react";
 import { createPortal } from "react-dom";
 import {
-  Send, User, Bot, Loader2, Command, MonitorIcon, Sparkles,
+  Send, Square, User, Bot, Loader2, Command, MonitorIcon, Sparkles,
   Code, Mic, MicOff, Volume2, VolumeX, GraduationCap,
   ChevronRight, Zap, BookOpen, BriefcaseBusiness, MessageSquare,
   Clock, Plus, ExternalLink, LogOut, Building2, ChevronDown, CheckCircle2,
@@ -93,56 +93,18 @@ function ThinkingIndicator() {
 
   return (
     <div className="flex flex-col gap-2.5 py-1 min-w-[200px] max-w-sm">
-      {/* Top Status Header with Glowing Sparkles */}
       <div className="flex items-center gap-2">
-        <div className="relative flex items-center justify-center w-4 h-4">
-          <motion.div
-            className="absolute inset-0 rounded-full bg-violet-500/30 blur-sm"
-            animate={{ scale: [1, 1.4, 1], opacity: [0.4, 0.8, 0.4] }}
-            transition={{ duration: 1.8, repeat: Infinity, ease: "easeInOut" }}
-          />
-          <motion.div
-            animate={{ rotate: 360 }}
-            transition={{ duration: 4, repeat: Infinity, ease: "linear" }}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-violet-400" />
-          </motion.div>
-        </div>
-
-        <motion.span
-          key={stage}
-          initial={{ opacity: 0, y: 3 }}
-          animate={{ opacity: 1, y: 0 }}
-          transition={{ duration: 0.3 }}
-          className="text-xs font-medium bg-gradient-to-r from-violet-300 via-indigo-200 to-violet-400 bg-clip-text text-transparent"
-        >
+        <Sparkles className="w-3.5 h-3.5 text-violet-400 animate-pulse shrink-0" />
+        <span className="text-xs font-medium bg-gradient-to-r from-violet-300 via-indigo-200 to-violet-400 bg-clip-text text-transparent">
           {stages[stage]}
-        </motion.span>
+        </span>
       </div>
 
-      {/* Shimmering Skeleton Waves */}
+      {/* Lightweight CSS Shimmering Skeleton Waves */}
       <div className="flex flex-col gap-1.5 w-full pt-0.5">
-        <div className="h-2 w-full rounded-full bg-white/[0.06] overflow-hidden relative">
-          <motion.div
-            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/20 to-transparent"
-            animate={{ x: ["-100%", "100%"] }}
-            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut" }}
-          />
-        </div>
-        <div className="h-2 w-4/5 rounded-full bg-white/[0.04] overflow-hidden relative">
-          <motion.div
-            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/15 to-transparent"
-            animate={{ x: ["-100%", "100%"] }}
-            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut", delay: 0.2 }}
-          />
-        </div>
-        <div className="h-2 w-3/5 rounded-full bg-white/[0.03] overflow-hidden relative">
-          <motion.div
-            className="absolute inset-0 bg-gradient-to-r from-transparent via-white/10 to-transparent"
-            animate={{ x: ["-100%", "100%"] }}
-            transition={{ duration: 1.4, repeat: Infinity, ease: "easeInOut", delay: 0.4 }}
-          />
-        </div>
+        <div className="h-2 w-full rounded-full bg-white/[0.08] animate-pulse" />
+        <div className="h-2 w-4/5 rounded-full bg-white/[0.06] animate-pulse" />
+        <div className="h-2 w-3/5 rounded-full bg-white/[0.04] animate-pulse" />
       </div>
     </div>
   );
@@ -197,10 +159,12 @@ export function ChatComponent() {
   const messagesWrapRef = useRef<HTMLDivElement>(null);
   const anchorUserMsgRef = useRef<HTMLDivElement | null>(null);
   const lastMsgRowRef = useRef<HTMLDivElement | null>(null);
+  const turnSpacerRef = useRef<HTMLDivElement | null>(null);
   const [activeTurnAnchorId, setActiveTurnAnchorId] = useState<string | null>(null);
-  const [turnSpacerHeight, setTurnSpacerHeight] = useState<number>(0);
+  const activeTurnAnchorIdRef = useRef<string | null>(null);
   const pendingAnchorScrollRef = useRef<string | null>(null);
   const pendingScrollBottomRef = useRef<boolean>(false);
+  const hasUserInteractedRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Student auth & panels state
@@ -296,10 +260,14 @@ export function ChatComponent() {
     [mapSummaryList, studentUser]
   );
 
-  // Sync activeSessionIdRef cleanly with React state
+  // Sync refs cleanly with React state
   useEffect(() => {
     activeSessionIdRef.current = sessionId;
   }, [sessionId]);
+
+  useEffect(() => {
+    activeTurnAnchorIdRef.current = activeTurnAnchorId;
+  }, [activeTurnAnchorId]);
 
   // Restore user + active backend conversation across refresh / reopen
   useEffect(() => {
@@ -338,16 +306,15 @@ export function ChatComponent() {
         if (targetId && (listedMatch || hasCredential)) {
           try {
             const detail = await fetchConversationDetail(targetId);
-            if (cancelled) return;
+            if (cancelled || hasUserInteractedRef.current) return;
             setSessionId(detail.conversation.id);
             activeSessionIdRef.current = detail.conversation.id;
             setStoredActiveConversationId(detail.conversation.id);
             pendingScrollBottomRef.current = true;
             setActiveTurnAnchorId(null);
-            setTurnSpacerHeight(0);
             setMessages(mapDetailMessages(detail.messages));
           } catch (err: unknown) {
-            if (cancelled) return;
+            if (cancelled || hasUserInteractedRef.current) return;
             const errStatus = (err as { status?: number })?.status;
             if (errStatus === 404 || errStatus === 403 || errStatus === 401) {
               setStoredActiveConversationId(null);
@@ -357,14 +324,14 @@ export function ChatComponent() {
               setMessages([]);
             }
           }
-        } else {
+        } else if (!hasUserInteractedRef.current) {
           if (targetId) setStoredActiveConversationId(null);
           const fresh = generateUUID();
           setSessionId(fresh);
           activeSessionIdRef.current = fresh;
         }
       } catch {
-        if (cancelled) return;
+        if (cancelled || hasUserInteractedRef.current) return;
         setIsBackendSynced(false);
         setHistoryError("Backend history unreachable — showing local session.");
         const fallbackId = getStoredActiveConversationId() || generateUUID();
@@ -569,7 +536,6 @@ export function ChatComponent() {
             .then((detail) => {
               pendingScrollBottomRef.current = true;
               setActiveTurnAnchorId(null);
-              setTurnSpacerHeight(0);
               setMessages(mapDetailMessages(detail.messages));
               setIsBackendSynced(true);
             })
@@ -669,18 +635,20 @@ export function ChatComponent() {
 
   const syncTurnSpacerAndScroll = useCallback(() => {
     const container = messagesWrapRef.current;
+    const spacerEl = turnSpacerRef.current;
     if (!container) return;
 
     if (messages.length === 0) {
-      setTurnSpacerHeight(0);
+      if (spacerEl) spacerEl.style.height = "0px";
       pendingAnchorScrollRef.current = null;
       pendingScrollBottomRef.current = false;
       return;
     }
 
-    if (pendingScrollBottomRef.current && !activeTurnAnchorId) {
+    const currentAnchorId = activeTurnAnchorIdRef.current;
+    if (pendingScrollBottomRef.current && !currentAnchorId) {
       pendingScrollBottomRef.current = false;
-      setTurnSpacerHeight(0);
+      if (spacerEl) spacerEl.style.height = "0px";
       requestAnimationFrame(() => {
         if (messagesWrapRef.current) {
           messagesWrapRef.current.scrollTop = messagesWrapRef.current.scrollHeight;
@@ -691,8 +659,10 @@ export function ChatComponent() {
 
     const anchorEl = anchorUserMsgRef.current;
     const lastEl = lastMsgRowRef.current;
-    if (!activeTurnAnchorId || !anchorEl || !lastEl) {
-      setTurnSpacerHeight((prev) => (prev === 0 ? prev : 0));
+    if (!currentAnchorId || !anchorEl || !lastEl) {
+      if (spacerEl && spacerEl.style.height !== "0px") {
+        spacerEl.style.height = "0px";
+      }
       return;
     }
 
@@ -703,38 +673,42 @@ export function ChatComponent() {
     const topGap = 16;
     const nextSpacer = Math.max(0, Math.ceil(containerH - activeTurnH - topGap));
 
-    setTurnSpacerHeight((prev) => (Math.abs(prev - nextSpacer) > 2 ? nextSpacer : prev));
+    if (spacerEl) {
+      spacerEl.style.height = `${nextSpacer}px`;
+    }
 
-    // Only align the newly sent question to the top once the spacer height is committed in DOM
-    if (
-      pendingAnchorScrollRef.current === activeTurnAnchorId &&
-      Math.abs(turnSpacerHeight - nextSpacer) <= 2
-    ) {
+    if (pendingAnchorScrollRef.current === currentAnchorId) {
       pendingAnchorScrollRef.current = null;
       container.scrollTo({
         top: Math.max(0, anchorTop - topGap),
         behavior: "smooth",
       });
     }
-  }, [activeTurnAnchorId, getRelativeOffsetTop, messages.length, turnSpacerHeight]);
+  }, [getRelativeOffsetTop, messages.length]);
 
   useLayoutEffect(() => {
     syncTurnSpacerAndScroll();
-  }, [messages, isTyping, activeTurnAnchorId, turnSpacerHeight, syncTurnSpacerAndScroll]);
+  }, [messages, isTyping, activeTurnAnchorId, syncTurnSpacerAndScroll]);
 
-  // Keep spacer accurate if viewport/container resizes (e.g. textarea auto-resize or mobile keyboard)
+  // Keep spacer accurate if container resizes (mobile keyboard / orientation) without causing React re-render loops
   useEffect(() => {
     const container = messagesWrapRef.current;
-    const lastEl = lastMsgRowRef.current;
     if (!container || typeof ResizeObserver === "undefined") return;
 
+    let rafId: number | null = null;
     const ro = new ResizeObserver(() => {
-      syncTurnSpacerAndScroll();
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      rafId = requestAnimationFrame(() => {
+        rafId = null;
+        syncTurnSpacerAndScroll();
+      });
     });
     ro.observe(container);
-    if (lastEl) ro.observe(lastEl);
-    return () => ro.disconnect();
-  }, [syncTurnSpacerAndScroll, messages.length, activeTurnAnchorId]);
+    return () => {
+      if (rafId !== null) cancelAnimationFrame(rafId);
+      ro.disconnect();
+    };
+  }, [syncTurnSpacerAndScroll]);
 
   // Abort ongoing response when component unmounts
   useEffect(() => {
@@ -786,10 +760,17 @@ export function ChatComponent() {
 
   // ── Conversation Handlers ──
   const handleStartNewChat = async () => {
+    hasUserInteractedRef.current = true;
+    if (abortControllerRef.current) {
+      abortControllerRef.current.abort();
+      abortControllerRef.current = null;
+      setIsTyping(false);
+    }
     pendingAnchorScrollRef.current = null;
     pendingScrollBottomRef.current = false;
+    activeTurnAnchorIdRef.current = null;
     setActiveTurnAnchorId(null);
-    setTurnSpacerHeight(0);
+    if (turnSpacerRef.current) turnSpacerRef.current.style.height = "0px";
     setMessages([]);
     setValue("");
     setIsHistoryOpen(false);
@@ -811,6 +792,7 @@ export function ChatComponent() {
   };
 
   const handleSelectConversation = async (conv: SavedConversation) => {
+    hasUserInteractedRef.current = true;
     setIsHistoryOpen(false);
     setIsHistoryLoading(true);
     setHistoryError(null);
@@ -820,16 +802,18 @@ export function ChatComponent() {
     try {
       const detail = await fetchConversationDetail(conv.id);
       pendingScrollBottomRef.current = true;
+      activeTurnAnchorIdRef.current = null;
       setActiveTurnAnchorId(null);
-      setTurnSpacerHeight(0);
+      if (turnSpacerRef.current) turnSpacerRef.current.style.height = "0px";
       setMessages(mapDetailMessages(detail.messages));
       setIsBackendSynced(true);
     } catch {
       setHistoryError("Unable to load messages for selected conversation.");
       if (conv.messages && conv.messages.length > 0) {
         pendingScrollBottomRef.current = true;
+        activeTurnAnchorIdRef.current = null;
         setActiveTurnAnchorId(null);
-        setTurnSpacerHeight(0);
+        if (turnSpacerRef.current) turnSpacerRef.current.style.height = "0px";
         setMessages(conv.messages as Message[]);
       } else {
         setMessages([]);
@@ -883,14 +867,16 @@ export function ChatComponent() {
   };
 
   const handleStudentLogout = () => {
+    hasUserInteractedRef.current = true;
     clearLocalAuthAndConversationState();
     setStudentUser(null);
     setNbnStatus(null);
     setSavedConversations([]);
     pendingAnchorScrollRef.current = null;
     pendingScrollBottomRef.current = false;
+    activeTurnAnchorIdRef.current = null;
     setActiveTurnAnchorId(null);
-    setTurnSpacerHeight(0);
+    if (turnSpacerRef.current) turnSpacerRef.current.style.height = "0px";
     setMessages([]);
     const freshId = generateUUID();
     setSessionId(freshId);
@@ -926,6 +912,8 @@ export function ChatComponent() {
     const text = typeof overrideValue === "string" ? overrideValue : value;
     if (!text.trim() || isTyping) return;
 
+    hasUserInteractedRef.current = true;
+
     if (abortControllerRef.current) {
       abortControllerRef.current.abort();
     }
@@ -941,6 +929,7 @@ export function ChatComponent() {
 
     const userMsg: Message = { id: generateUUID(), role: "user", content: text };
     pendingAnchorScrollRef.current = userMsg.id;
+    activeTurnAnchorIdRef.current = userMsg.id;
     setActiveTurnAnchorId(userMsg.id);
     setMessages((p) => [...p, userMsg]);
 
@@ -1008,45 +997,65 @@ export function ChatComponent() {
       };
 
       let serverChatId: string | undefined;
+      let sseBuffer = "";
+
+      const processSseLine = (rawLine: string) => {
+        const line = rawLine.replace(/\r$/, "");
+        if (!line || line.startsWith(":") || !line.startsWith("data: ")) return;
+        const data = line.slice(6);
+        if (data.trim() === "[DONE]") {
+          if (speechSynthesisActive) speakText(clean(full));
+          return;
+        }
+        if (data.trim().startsWith("{") && data.includes('"type"')) {
+          try {
+            const meta = JSON.parse(data);
+            if (meta?.type === "status") {
+              return;
+            }
+            if (meta?.type === "meta") {
+              if (meta?.chat_id) serverChatId = meta.chat_id;
+              if (meta?.guest_token) persistGuestTokenFromResponse(null, meta.guest_token);
+              const returnedCid = meta?.conversation_id || meta?.session_id;
+              if (returnedCid) {
+                setSessionId(returnedCid);
+                activeSessionIdRef.current = returnedCid;
+                setStoredActiveConversationId(returnedCid);
+              }
+              return;
+            }
+            if (meta?.type === "error") {
+              full = meta.message || "Sorry, an error occurred while generating your response.";
+              return;
+            }
+          } catch {
+            // ignore non-JSON payload chunks
+          }
+        }
+        const token = data.replace(/\\n/g, "\n");
+        full += token;
+      };
+
       while (true) {
         if (controller.signal.aborted) {
-          reader.cancel().catch(() => { });
+          reader.cancel().catch(() => {});
           break;
         }
         const { done, value: chunk } = await reader.read();
-        if (done) break;
-        const decoded = decoder.decode(chunk, { stream: true });
-        for (const line of decoded.split("\n")) {
-          if (!line.startsWith("data: ")) continue;
-          const data = line.slice(6);
-          if (data.trim() === "[DONE]") {
-            if (speechSynthesisActive) speakText(clean(full));
-            continue;
-          }
-          if (data.trim().startsWith("{") && data.includes('"type"')) {
-            try {
-              const meta = JSON.parse(data);
-              if (meta?.type === "meta") {
-                if (meta?.chat_id) serverChatId = meta.chat_id;
-                if (meta?.guest_token) persistGuestTokenFromResponse(null, meta.guest_token);
-                const returnedCid = meta?.conversation_id || meta?.session_id;
-                if (returnedCid) {
-                  setSessionId(returnedCid);
-                  activeSessionIdRef.current = returnedCid;
-                  setStoredActiveConversationId(returnedCid);
-                }
-                continue;
-              }
-              if (meta?.type === "error") {
-                full = meta.message || "Sorry, an error occurred while generating your response.";
-                continue;
-              }
-            } catch {
-              // ignore non-meta JSON
+        if (done) {
+          sseBuffer += decoder.decode();
+          if (sseBuffer) {
+            for (const tailLine of sseBuffer.split("\n")) {
+              processSseLine(tailLine);
             }
           }
-          const token = data.replace(/\\n/g, "\n");
-          full += token;
+          break;
+        }
+        sseBuffer += decoder.decode(chunk, { stream: true });
+        const lines = sseBuffer.split("\n");
+        sseBuffer = lines.pop() ?? "";
+        for (const line of lines) {
+          processSseLine(line);
         }
         scheduleUpdate();
       }
@@ -1106,8 +1115,9 @@ export function ChatComponent() {
     if (!raw) return "";
     let s = raw;
 
-    // 1. Remove think tags and markdown code fences
+    // 1. Remove closed and unclosed think tags and markdown code fences
     s = s.replace(/<think>[\s\S]*?<\/think>/gi, "");
+    s = s.replace(/<think>[\s\S]*/gi, "");
     s = s.replace(/^```(?:json)?\s*/gm, "").replace(/```\s*$/gm, "").trim();
 
     // 2. Extract answer if JSON or partial JSON
@@ -1143,6 +1153,60 @@ export function ChatComponent() {
 
     return s.trim();
   }
+
+  const markdownComponents = useMemo(
+    () => ({
+      p: ({ children }: { children?: React.ReactNode }) => <p className="zen-md-p">{children}</p>,
+      h1: ({ children }: { children?: React.ReactNode }) => <h1 className="zen-md-h1">{children}</h1>,
+      h2: ({ children }: { children?: React.ReactNode }) => <h2 className="zen-md-h2">{children}</h2>,
+      h3: ({ children }: { children?: React.ReactNode }) => <h3 className="zen-md-h3">{children}</h3>,
+      ul: ({ children }: { children?: React.ReactNode }) => <ul className="zen-md-ul">{children}</ul>,
+      ol: ({ children }: { children?: React.ReactNode }) => <ol className="zen-md-ol">{children}</ol>,
+      li: ({ children }: { children?: React.ReactNode }) => <li className="zen-md-li">{children}</li>,
+      strong: ({ children }: { children?: React.ReactNode }) => <strong className="zen-md-strong">{children}</strong>,
+      table: ({ children }: { children?: React.ReactNode }) => (
+        <div className="zen-table-wrap my-3"><table>{children}</table></div>
+      ),
+      a: ({ href, children }: { href?: string; children?: React.ReactNode }) => {
+        const hrefStr = href || "";
+        const textStr = String(children || "").toLowerCase();
+        const isNbNConnect =
+          hrefStr.includes("/auth/nbn/authorize") ||
+          hrefStr.includes("nbn.mitsgwalior.in") ||
+          textStr.includes("connect mits nbn");
+        if (isNbNConnect) {
+          return (
+            <a
+              href={href}
+              onClick={(e) => {
+                if (hrefStr.includes("/auth/nbn/authorize")) {
+                  e.preventDefault();
+                  handleConnectNbn();
+                }
+              }}
+              className="inline-flex items-center gap-2 px-3.5 py-2 my-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-lg shadow-violet-500/25 border border-violet-400/30 transition-all transform hover:-translate-y-0.5 active:translate-y-0 no-underline cursor-pointer"
+            >
+              <ShieldCheck className="w-4 h-4 text-emerald-300" />
+              <span>{children}</span>
+              <ExternalLink className="w-3.5 h-3.5 opacity-80" />
+            </a>
+          );
+        }
+        return (
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="text-violet-400 hover:text-violet-300 underline underline-offset-2 inline-flex items-center gap-0.5 font-medium"
+          >
+            {children}
+            <ExternalLink className="w-3 h-3 opacity-60 inline ml-0.5" />
+          </a>
+        );
+      },
+    }),
+    [handleConnectNbn]
+  );
 
   const hasMessages = messages.length > 0;
 
@@ -1572,56 +1636,7 @@ export function ChatComponent() {
                             ? (
                               <ReactMarkdown
                                 remarkPlugins={[remarkGfm]}
-                                components={{
-                                  p: ({ children }) => <p className="zen-md-p">{children}</p>,
-                                  h1: ({ children }) => <h1 className="zen-md-h1">{children}</h1>,
-                                  h2: ({ children }) => <h2 className="zen-md-h2">{children}</h2>,
-                                  h3: ({ children }) => <h3 className="zen-md-h3">{children}</h3>,
-                                  ul: ({ children }) => <ul className="zen-md-ul">{children}</ul>,
-                                  ol: ({ children }) => <ol className="zen-md-ol">{children}</ol>,
-                                  li: ({ children }) => <li className="zen-md-li">{children}</li>,
-                                  strong: ({ children }) => <strong className="zen-md-strong">{children}</strong>,
-                                  table: ({ children }) => (
-                                    <div className="zen-table-wrap my-3"><table>{children}</table></div>
-                                  ),
-                                  a: ({ href, children }) => {
-                                    const hrefStr = href || "";
-                                    const textStr = String(children || "").toLowerCase();
-                                    const isNbNConnect =
-                                      hrefStr.includes("/auth/nbn/authorize") ||
-                                      hrefStr.includes("nbn.mitsgwalior.in") ||
-                                      textStr.includes("connect mits nbn");
-                                    if (isNbNConnect) {
-                                      return (
-                                        <a
-                                          href={href}
-                                          onClick={(e) => {
-                                            if (hrefStr.includes("/auth/nbn/authorize")) {
-                                              e.preventDefault();
-                                              handleConnectNbn();
-                                            }
-                                          }}
-                                          className="inline-flex items-center gap-2 px-3.5 py-2 my-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-lg shadow-violet-500/25 border border-violet-400/30 transition-all transform hover:-translate-y-0.5 active:translate-y-0 no-underline cursor-pointer"
-                                        >
-                                          <ShieldCheck className="w-4 h-4 text-emerald-300" />
-                                          <span>{children}</span>
-                                          <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                                        </a>
-                                      );
-                                    }
-                                    return (
-                                      <a
-                                        href={href}
-                                        target="_blank"
-                                        rel="noopener noreferrer"
-                                        className="text-violet-400 hover:text-violet-300 underline underline-offset-2 inline-flex items-center gap-0.5 font-medium"
-                                      >
-                                        {children}
-                                        <ExternalLink className="w-3 h-3 opacity-60 inline ml-0.5" />
-                                      </a>
-                                    );
-                                  },
-                                }}
+                                components={markdownComponents}
                               >
                                 {clean(msg.content)}
                               </ReactMarkdown>
@@ -1665,9 +1680,7 @@ export function ChatComponent() {
                     </div>
                   </motion.div>
                 ))}
-                {turnSpacerHeight > 0 && (
-                  <div aria-hidden style={{ height: `${turnSpacerHeight}px`, flexShrink: 0 }} />
-                )}
+                <div ref={turnSpacerRef} aria-hidden style={{ height: "0px", flexShrink: 0 }} />
               </div>
             )}
         </div>
@@ -1763,21 +1776,30 @@ export function ChatComponent() {
                 </button>
               </div>
 
-              {/* Send */}
-              <motion.button
-                type="button"
-                onClick={handleSend}
-                disabled={isTyping || !value.trim()}
-                className={cn("zen-send-btn", value.trim() && !isTyping ? "zen-send-btn--active" : "zen-send-btn--disabled")}
-                whileHover={value.trim() && !isTyping ? { scale: 1.04 } : {}}
-                whileTap={value.trim() && !isTyping ? { scale: 0.96 } : {}}
-              >
-                {isTyping
-                  ? <Loader2 className="w-3.5 h-3.5 animate-[spin_1.5s_linear_infinite]" />
-                  : <Send className="w-3.5 h-3.5" />
-                }
-                <span className="text-xs sm:text-sm font-semibold">{isTyping ? "Thinking…" : "Send"}</span>
-              </motion.button>
+              {/* Send / Stop */}
+              {isTyping ? (
+                <button
+                  type="button"
+                  onClick={handleStop}
+                  className="zen-send-btn bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 border border-rose-500/40"
+                  title="Stop generating"
+                >
+                  <Square className="w-3 h-3 fill-current" />
+                  <span className="text-xs sm:text-sm font-semibold">Stop</span>
+                </button>
+              ) : (
+                <motion.button
+                  type="button"
+                  onClick={handleSend}
+                  disabled={!value.trim()}
+                  className={cn("zen-send-btn", value.trim() ? "zen-send-btn--active" : "zen-send-btn--disabled")}
+                  whileHover={value.trim() ? { scale: 1.04 } : {}}
+                  whileTap={value.trim() ? { scale: 0.96 } : {}}
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span className="text-xs sm:text-sm font-semibold">Send</span>
+                </motion.button>
+              )}
             </div>
           </motion.div>
 

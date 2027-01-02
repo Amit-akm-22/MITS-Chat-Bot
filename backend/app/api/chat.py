@@ -868,6 +868,9 @@ async def chat_stream(
                     tok = evt.get("content", "")
                     if tok:
                         yield f"data: {tok.replace(chr(10), chr(92) + 'n')}\n\n"
+                elif evt_type == "status":
+                    # Emit valid SSE comment heartbeat so edge/mobile proxies don't idle-timeout during retrieval
+                    yield ": keepalive\n\n"
                 elif evt_type == "meta":
                     yield f"data: {json.dumps(evt)}\n\n"
                 elif evt_type == "done":
@@ -891,6 +894,7 @@ async def chat_stream(
             yield "data: [DONE]\n\n"
 
     async def event_generator():
+        yield ": stream-open\n\n"
         with trace_stream(
             name="chat-stream",
             session_id=conv_id,
