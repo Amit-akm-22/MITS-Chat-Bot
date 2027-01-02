@@ -155,6 +155,9 @@ class TestNbNIntegrationSuite(unittest.IsolatedAsyncioTestCase):
                 pending_query="mera no dues status",
             )
             auth_url = auth_info["authorization_url"]
+            self.assertIn("/api/chatbot-oauth/authorize?", auth_url)
+            self.assertIn("client_id=", auth_url)
+            self.assertNotIn("client_id=&", auth_url)
             self.assertIn("code_challenge=", auth_url)
 
             from sqlalchemy import select

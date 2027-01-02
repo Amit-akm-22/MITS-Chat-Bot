@@ -4,6 +4,10 @@ Handles authentication, FAQ management, Analytics, and triggering the Crawler.
 """
 
 import logging
+import secrets
+import time
+from datetime import timedelta
+from urllib.parse import urlencode, quote_plus
 import httpx
 from typing import List, Optional
 from pydantic import BaseModel
@@ -18,7 +22,7 @@ from app.models.schemas import (
     GoogleVerifyRequest, GoogleAuthResponse
 )
 from app.models.database import get_db, FAQEntry, ChatHistory, Document, DocumentChunk, RLEvent, CrawlLog
-from app.core.security import create_access_token, authenticate_admin
+from app.core.security import create_access_token, verify_token, authenticate_admin
 from app.config import get_settings
 from app.services.fallback_store import (
     get_fallback_analytics,
@@ -77,6 +81,63 @@ async def get_google_oauth_config():
     }
 
 
+_GOOGLE_OAUTH_STATE_PURPOSE = "admin_google_oauth_state"
+_GOOGLE_OAUTH_STATE_TTL_SECONDS = 600
+# Best-effort single-use nonce replay guard for callback URLs
+_CONSUMED_GOOGLE_OAUTH_NONCES: dict[str, float] = {}
+
+
+def _create_google_oauth_state() -> str:
+    """Create a short-lived signed CSRF state token for Admin Google OAuth."""
+    return create_access_token(
+        {
+            "sub": _GOOGLE_OAUTH_STATE_PURPOSE,
+            "purpose": _GOOGLE_OAUTH_STATE_PURPOSE,
+            "nonce": secrets.token_urlsafe(24),
+        },
+        expires_delta=timedelta(seconds=_GOOGLE_OAUTH_STATE_TTL_SECONDS),
+    )
+
+
+def _validate_google_oauth_state(state: Optional[str]) -> bool:
+    """Verify signed CSRF state token and prevent single-worker nonce replay."""
+    if not state or not state.strip():
+        return False
+    try:
+        payload = verify_token(state.strip())
+    except HTTPException:
+        return False
+    if payload.get("purpose") != _GOOGLE_OAUTH_STATE_PURPOSE:
+        return False
+    nonce = str(payload.get("nonce") or "").strip()
+    if not nonce:
+        return False
+    now = time.time()
+    expired = [k for k, exp_ts in _CONSUMED_GOOGLE_OAUTH_NONCES.items() if exp_ts <= now]
+    for k in expired:
+        _CONSUMED_GOOGLE_OAUTH_NONCES.pop(k, None)
+    if nonce in _CONSUMED_GOOGLE_OAUTH_NONCES:
+        return False
+    _CONSUMED_GOOGLE_OAUTH_NONCES[nonce] = now + _GOOGLE_OAUTH_STATE_TTL_SECONDS
+    return True
+
+
+def _validate_admin_google_identity(info: dict) -> tuple[Optional[str], Optional[str]]:
+    """
+    Validate verified Google email and fail-closed GOOGLE_ALLOWED_EMAILS whitelist.
+    Returns (normalized_email, error_code) where error_code is None on success.
+    """
+    email = str(info.get("email") or "").strip().lower()
+    email_verified = info.get("email_verified") in (True, "true", "True", 1, "1")
+    if not email or not email_verified:
+        return None, "unverified_email"
+
+    allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
+    if not allowed or email not in allowed:
+        return email, "unauthorized_email"
+    return email, None
+
+
 @router.post("/auth/google/verify", response_model=GoogleAuthResponse)
 async def verify_google_credential(body: GoogleVerifyRequest):
     """
@@ -114,17 +175,13 @@ async def verify_google_credential(body: GoogleVerifyRequest):
                 detail="Google Client ID mismatch",
             )
 
-        email = info.get("email", "").lower()
-        email_verified = info.get("email_verified") in (True, "true", "True", 1, "1")
-        if not email or not email_verified:
+        email, identity_err = _validate_admin_google_identity(info)
+        if identity_err == "unverified_email":
             raise HTTPException(
                 status_code=status.HTTP_401_UNAUTHORIZED,
                 detail="Google email is not verified",
             )
-
-        # Fail closed: require explicit GOOGLE_ALLOWED_EMAILS whitelist for admin Google OAuth
-        allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
-        if not allowed or email not in allowed:
+        if identity_err == "unauthorized_email":
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,
                 detail=f"Email '{email}' is not authorized for admin access",
@@ -163,14 +220,14 @@ async def verify_google_credential(body: GoogleVerifyRequest):
 
 @router.get("/auth/google/login")
 async def google_oauth_login():
-    """Redirects the browser to Google's OAuth 2.0 authorization screen."""
-    from urllib.parse import urlencode
-
+    """Redirects the browser to Google's OAuth 2.0 authorization screen with signed CSRF state."""
+    state = _create_google_oauth_state()
     params = {
         "client_id": settings.GOOGLE_CLIENT_ID,
         "redirect_uri": settings.GOOGLE_REDIRECT_URI,
         "response_type": "code",
         "scope": "openid email profile",
+        "state": state,
         "access_type": "offline",
         "prompt": "select_account",
     }
@@ -179,17 +236,33 @@ async def google_oauth_login():
 
 
 @router.get("/auth/google/callback")
-async def google_oauth_callback(code: Optional[str] = None, error: Optional[str] = None):
+async def google_oauth_callback(
+    code: Optional[str] = None,
+    state: Optional[str] = None,
+    error: Optional[str] = None,
+):
     """
     Google OAuth 2.0 callback endpoint.
-    Exchanges code for tokens, verifies the user, issues a JWT token,
-    and redirects back to the frontend admin dashboard.
+    Validates CSRF state, exchanges code for tokens, verifies email_verified & whitelist,
+    issues a JWT token, and redirects back to the frontend admin dashboard.
     """
-    if error or not code:
-        err_msg = error or "Authorization code missing"
-        logger.error(f"Google OAuth callback error: {err_msg}")
+    if error:
+        logger.error(f"Google OAuth callback error: {error}")
         return RedirectResponse(
-            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error={err_msg}",
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error={quote_plus(error)}",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
+    if not code:
+        return RedirectResponse(
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=missing_code",
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+        )
+
+    if not _validate_google_oauth_state(state):
+        logger.warning("Google OAuth callback rejected invalid or replayed state")
+        return RedirectResponse(
+            url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=invalid_state",
             status_code=status.HTTP_307_TEMPORARY_REDIRECT,
         )
 
@@ -228,11 +301,10 @@ async def google_oauth_callback(code: Optional[str] = None, error: Optional[str]
                 )
             user_info = user_resp.json()
 
-        email = user_info.get("email", "").lower()
-        allowed = [e.strip().lower() for e in settings.GOOGLE_ALLOWED_EMAILS.split(",") if e.strip()]
-        if allowed and email not in allowed:
+        email, identity_err = _validate_admin_google_identity(user_info)
+        if identity_err:
             return RedirectResponse(
-                url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error=unauthorized_email",
+                url=f"{settings.GOOGLE_FRONTEND_REDIRECT}?error={identity_err}",
                 status_code=status.HTTP_307_TEMPORARY_REDIRECT,
             )
 

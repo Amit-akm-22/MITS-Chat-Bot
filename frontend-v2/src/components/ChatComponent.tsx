@@ -418,24 +418,59 @@ export function ChatComponent() {
     }
   }, []);
 
-  const handleConnectNbn = useCallback((pendingQuery?: string) => {
+  const handleConnectNbn = useCallback(async (pendingQuery?: string) => {
     const token = typeof window !== "undefined" ? localStorage.getItem("mits_student_token") : null;
     const userStr = typeof window !== "undefined" ? localStorage.getItem("mits_student_user") : null;
-    const user = userStr ? JSON.parse(userStr) : null;
-    const email = user?.email;
+    let email: string | undefined;
+    try {
+      email = userStr ? JSON.parse(userStr)?.email : undefined;
+    } catch {
+      email = undefined;
+    }
 
-    if (!email && !token) {
+    if (!token) {
       setIsAuthModalOpen(true);
       return;
     }
 
     const params = new URLSearchParams();
+    params.append("redirect", "false");
     if (sessionId) params.append("session_id", sessionId);
     if (email) params.append("student_email", email);
     if (pendingQuery) params.append("pending_query", pendingQuery);
 
-    const authUrl = getApiUrl(`/auth/nbn/authorize?${params.toString()}`);
-    window.location.href = authUrl;
+    setNbnLoading(true);
+    try {
+      const res = await fetch(getApiUrl(`/auth/nbn/authorize?${params.toString()}`), {
+        headers: { Authorization: `Bearer ${token}` },
+      });
+
+      if (res.status === 401) {
+        setIsAuthModalOpen(true);
+        return;
+      }
+
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.detail || "Failed to initiate MITS NbN account linking.");
+      }
+
+      const data = await res.json();
+      if (!data?.authorization_url) {
+        throw new Error("Authorization URL missing from server response.");
+      }
+
+      window.location.href = data.authorization_url;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Failed to connect MITS NbN Portal.";
+      setNbnNotification({
+        type: "error",
+        message: msg,
+      });
+      setTimeout(() => setNbnNotification(null), 6000);
+    } finally {
+      setNbnLoading(false);
+    }
   }, [sessionId]);
 
   const handleDisconnectNbn = useCallback(async () => {
@@ -1211,13 +1246,14 @@ export function ChatComponent() {
                           ) : (
                             <button
                               type="button"
+                              disabled={nbnLoading}
                               onClick={() => {
                                 setIsStudentMenuOpen(false);
                                 handleConnectNbn();
                               }}
-                              className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-medium text-[11px] shadow-sm transition-colors cursor-pointer"
+                              className="w-full flex items-center justify-center gap-1.5 px-2 py-1.5 rounded-md bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-medium text-[11px] shadow-sm transition-colors cursor-pointer disabled:opacity-60"
                             >
-                              <Link2 className="w-3 h-3" />
+                              {nbnLoading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Link2 className="w-3 h-3" />}
                               <span>Connect NbN Portal</span>
                             </button>
                           )}
@@ -1421,6 +1457,12 @@ export function ChatComponent() {
                                       return (
                                         <a
                                           href={href}
+                                          onClick={(e) => {
+                                            if (hrefStr.includes("/auth/nbn/authorize")) {
+                                              e.preventDefault();
+                                              handleConnectNbn();
+                                            }
+                                          }}
                                           className="inline-flex items-center gap-2 px-3.5 py-2 my-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 hover:from-violet-500 hover:to-indigo-500 text-white font-semibold text-xs shadow-lg shadow-violet-500/25 border border-violet-400/30 transition-all transform hover:-translate-y-0.5 active:translate-y-0 no-underline cursor-pointer"
                                         >
                                           <ShieldCheck className="w-4 h-4 text-emerald-300" />

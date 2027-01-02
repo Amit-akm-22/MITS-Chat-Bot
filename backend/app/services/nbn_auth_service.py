@@ -90,6 +90,11 @@ def generate_state() -> str:
     return secrets.token_urlsafe(32)
 
 
+def _get_nbn_client_id() -> str:
+    """Return configured NbN OAuth client_id, falling back to public client ID."""
+    return (settings.NBN_CLIENT_ID or "").strip() or "mits-chatbot-v1"
+
+
 # ── OAuth 2.0 PKCE Flow Implementation ──────────────────────
 
 async def initiate_nbn_oauth(
@@ -97,7 +102,7 @@ async def initiate_nbn_oauth(
     db: AsyncSession,
     session_id: Optional[str] = None,
     pending_query: Optional[str] = None,
-) -> Dict[str, str]:
+) -> Dict[str, Any]:
     """
     Initiate OAuth 2.0 PKCE flow.
     Stores transient state and verifier in DB with a 10-minute expiry window.
@@ -127,19 +132,19 @@ async def initiate_nbn_oauth(
     db.add(oauth_state)
     await db.commit()
 
-    # Build authorization URL
+    # Build authorization URL pointing to NbN's backend OAuth entry point
     params = {
         "response_type": "code",
-        "client_id": settings.NBN_CLIENT_ID,
+        "client_id": _get_nbn_client_id(),
         "redirect_uri": settings.NBN_REDIRECT_URI,
         "scope": settings.NBN_SCOPES,
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
     }
-    
+
     base_url = settings.NBN_BASE_URL.rstrip("/")
-    auth_url = f"{base_url}/oauth/authorize?{urlencode(params)}"
+    auth_url = f"{base_url}/api/chatbot-oauth/authorize?{urlencode(params)}"
 
     return {
         "authorization_url": auth_url,
@@ -183,16 +188,17 @@ async def exchange_nbn_code(
     await db.delete(oauth_state)
     await db.commit()
 
-    # 2. Exchange code at NbN token endpoint
+    # 2. Exchange code at NbN token endpoint (PKCE public client; omit client_secret when empty)
     token_url = f"{settings.NBN_BASE_URL.rstrip('/')}/api/chatbot-oauth/token"
     token_payload = {
         "grant_type": "authorization_code",
-        "client_id": settings.NBN_CLIENT_ID,
-        "client_secret": settings.NBN_CLIENT_SECRET,
+        "client_id": _get_nbn_client_id(),
         "code": code,
         "redirect_uri": settings.NBN_REDIRECT_URI,
         "code_verifier": code_verifier,
     }
+    if settings.NBN_CLIENT_SECRET:
+        token_payload["client_secret"] = settings.NBN_CLIENT_SECRET
 
     try:
         async with httpx.AsyncClient(timeout=float(settings.NBN_REQUEST_TIMEOUT)) as client:
@@ -351,9 +357,10 @@ async def refresh_nbn_token(account: LinkedNbnAccount, db: AsyncSession) -> str:
     payload = {
         "grant_type": "refresh_token",
         "refresh_token": refresh_token,
-        "client_id": settings.NBN_CLIENT_ID,
-        "client_secret": settings.NBN_CLIENT_SECRET,
+        "client_id": _get_nbn_client_id(),
     }
+    if settings.NBN_CLIENT_SECRET:
+        payload["client_secret"] = settings.NBN_CLIENT_SECRET
 
     async with httpx.AsyncClient(timeout=float(settings.NBN_REQUEST_TIMEOUT)) as client:
         resp = await client.post(token_url, data=payload)
@@ -410,15 +417,17 @@ async def disconnect_nbn_account(chatbot_user_id: str, db: AsyncSession) -> bool
     try:
         access_token = decrypt_token(account.encrypted_access_token)
         revoke_url = f"{settings.NBN_BASE_URL.rstrip('/')}/oauth/revoke"
+        revoke_payload = {
+            "token": access_token,
+            "token_type_hint": "access_token",
+            "client_id": _get_nbn_client_id(),
+        }
+        if settings.NBN_CLIENT_SECRET:
+            revoke_payload["client_secret"] = settings.NBN_CLIENT_SECRET
         async with httpx.AsyncClient(timeout=5.0) as client:
             await client.post(
                 revoke_url,
-                data={
-                    "token": access_token,
-                    "token_type_hint": "access_token",
-                    "client_id": settings.NBN_CLIENT_ID,
-                    "client_secret": settings.NBN_CLIENT_SECRET,
-                },
+                data=revoke_payload,
             )
     except Exception as e:
         logger.warning(f"Revoke call to NbN failed or unsupported: {e}")

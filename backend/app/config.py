@@ -118,7 +118,7 @@ class Settings(BaseSettings):
 
     # ── MITS NbN Portal OAuth & API ───────────────────────
     NBN_BASE_URL: str = "https://nbn.mitsgwalior.in"
-    NBN_CLIENT_ID: str = ""
+    NBN_CLIENT_ID: str = "mits-chatbot-v1"
     NBN_CLIENT_SECRET: str = ""
     NBN_REDIRECT_URI: str = "http://localhost:8100/api/auth/nbn/callback"
     NBN_FRONTEND_REDIRECT: str = "http://localhost:3000"
