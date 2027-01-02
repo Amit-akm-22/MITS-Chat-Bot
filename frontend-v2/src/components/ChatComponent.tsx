@@ -1584,8 +1584,8 @@ export function ChatComponent() {
                       whileTap={{ scale: 0.97 }}
                     >
                       <span className="zen-topic-pill-icon">{t.icon}</span>
-                      {t.label}
-                      <ChevronRight className="w-3 h-3 ml-auto opacity-40" />
+                      <span className="truncate flex-1">{t.label}</span>
+                      <ChevronRight className="w-3 h-3 shrink-0 opacity-45" />
                     </motion.button>
                   ))}
                 </motion.div>
