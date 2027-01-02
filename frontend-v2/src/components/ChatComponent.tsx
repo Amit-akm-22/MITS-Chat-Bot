@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useRef, useEffect, useLayoutEffect, useCallback } from "react";
 import {
   Send, User, Bot, Loader2, Command, MonitorIcon, Sparkles,
   Code, Mic, MicOff, Volume2, VolumeX, GraduationCap,
@@ -193,8 +193,13 @@ export function ChatComponent() {
   const [isBackendSynced, setIsBackendSynced] = useState<boolean>(false);
   const [isHistoryLoading, setIsHistoryLoading] = useState<boolean>(false);
   const [historyError, setHistoryError] = useState<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement>(null);
-  const footerBottomRef = useRef<HTMLDivElement>(null);
+  const messagesWrapRef = useRef<HTMLDivElement>(null);
+  const anchorUserMsgRef = useRef<HTMLDivElement | null>(null);
+  const lastMsgRowRef = useRef<HTMLDivElement | null>(null);
+  const [activeTurnAnchorId, setActiveTurnAnchorId] = useState<string | null>(null);
+  const [turnSpacerHeight, setTurnSpacerHeight] = useState<number>(0);
+  const pendingAnchorScrollRef = useRef<string | null>(null);
+  const pendingScrollBottomRef = useRef<boolean>(false);
   const abortControllerRef = useRef<AbortController | null>(null);
 
   // Student auth & panels state
@@ -335,6 +340,9 @@ export function ChatComponent() {
             setSessionId(detail.conversation.id);
             activeSessionIdRef.current = detail.conversation.id;
             setStoredActiveConversationId(detail.conversation.id);
+            pendingScrollBottomRef.current = true;
+            setActiveTurnAnchorId(null);
+            setTurnSpacerHeight(0);
             setMessages(mapDetailMessages(detail.messages));
           } catch (err: unknown) {
             if (cancelled) return;
@@ -545,6 +553,9 @@ export function ChatComponent() {
           setStoredActiveConversationId(returnedConvId);
           fetchConversationDetail(returnedConvId)
             .then((detail) => {
+              pendingScrollBottomRef.current = true;
+              setActiveTurnAnchorId(null);
+              setTurnSpacerHeight(0);
               setMessages(mapDetailMessages(detail.messages));
               setIsBackendSynced(true);
             })
@@ -627,41 +638,89 @@ export function ChatComponent() {
     { icon: <Sparkles className="w-4 h-4" />, label: "Placements", description: "Ask about placements", prefix: "/placements" },
   ];
 
-  const isAnyStreaming = messages.some((m) => m.isStreaming);
-  const scrollRafRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    if (!isTyping) return;
-    if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
-
-    scrollRafRef.current = requestAnimationFrame(() => {
-      scrollRafRef.current = null;
-      footerBottomRef.current?.scrollIntoView({
-        behavior: isAnyStreaming ? "auto" : "smooth",
-        block: "end",
-      });
-    });
-
-    return () => {
-      if (scrollRafRef.current) cancelAnimationFrame(scrollRafRef.current);
-    };
-  }, [messages, isAnyStreaming, isTyping]);
-
-  // When chatbot is thinking, automatically scroll so the footer is in view
-  useEffect(() => {
-    if (isTyping) {
-      const t1 = setTimeout(() => {
-        footerBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-      }, 50);
-      const t2 = setTimeout(() => {
-        footerBottomRef.current?.scrollIntoView({ behavior: "smooth", block: "end" });
-      }, 250);
-      return () => {
-        clearTimeout(t1);
-        clearTimeout(t2);
-      };
+  // Compute layout offsetTop relative to the scrollable .zen-messages-wrap container
+  // (immune to CSS transform animations on Framer Motion rows)
+  const getRelativeOffsetTop = useCallback((el: HTMLElement, container: HTMLElement): number => {
+    let top = 0;
+    let curr: HTMLElement | null = el;
+    while (curr && curr !== container) {
+      top += curr.offsetTop;
+      curr = curr.offsetParent as HTMLElement | null;
     }
-  }, [isTyping]);
+    if (curr === container) return top;
+    const elRect = el.getBoundingClientRect();
+    const contRect = container.getBoundingClientRect();
+    return container.scrollTop + (elRect.top - contRect.top);
+  }, []);
+
+  const syncTurnSpacerAndScroll = useCallback(() => {
+    const container = messagesWrapRef.current;
+    if (!container) return;
+
+    if (messages.length === 0) {
+      setTurnSpacerHeight(0);
+      pendingAnchorScrollRef.current = null;
+      pendingScrollBottomRef.current = false;
+      return;
+    }
+
+    if (pendingScrollBottomRef.current && !activeTurnAnchorId) {
+      pendingScrollBottomRef.current = false;
+      setTurnSpacerHeight(0);
+      requestAnimationFrame(() => {
+        if (messagesWrapRef.current) {
+          messagesWrapRef.current.scrollTop = messagesWrapRef.current.scrollHeight;
+        }
+      });
+      return;
+    }
+
+    const anchorEl = anchorUserMsgRef.current;
+    const lastEl = lastMsgRowRef.current;
+    if (!activeTurnAnchorId || !anchorEl || !lastEl) {
+      setTurnSpacerHeight((prev) => (prev === 0 ? prev : 0));
+      return;
+    }
+
+    const containerH = container.clientHeight;
+    const anchorTop = getRelativeOffsetTop(anchorEl, container);
+    const lastBottom = getRelativeOffsetTop(lastEl, container) + lastEl.offsetHeight;
+    const activeTurnH = Math.max(0, lastBottom - anchorTop);
+    const topGap = 16;
+    const nextSpacer = Math.max(0, Math.ceil(containerH - activeTurnH - topGap));
+
+    setTurnSpacerHeight((prev) => (Math.abs(prev - nextSpacer) > 2 ? nextSpacer : prev));
+
+    // Only align the newly sent question to the top once the spacer height is committed in DOM
+    if (
+      pendingAnchorScrollRef.current === activeTurnAnchorId &&
+      Math.abs(turnSpacerHeight - nextSpacer) <= 2
+    ) {
+      pendingAnchorScrollRef.current = null;
+      container.scrollTo({
+        top: Math.max(0, anchorTop - topGap),
+        behavior: "smooth",
+      });
+    }
+  }, [activeTurnAnchorId, getRelativeOffsetTop, messages.length, turnSpacerHeight]);
+
+  useLayoutEffect(() => {
+    syncTurnSpacerAndScroll();
+  }, [messages, isTyping, activeTurnAnchorId, turnSpacerHeight, syncTurnSpacerAndScroll]);
+
+  // Keep spacer accurate if viewport/container resizes (e.g. textarea auto-resize or mobile keyboard)
+  useEffect(() => {
+    const container = messagesWrapRef.current;
+    const lastEl = lastMsgRowRef.current;
+    if (!container || typeof ResizeObserver === "undefined") return;
+
+    const ro = new ResizeObserver(() => {
+      syncTurnSpacerAndScroll();
+    });
+    ro.observe(container);
+    if (lastEl) ro.observe(lastEl);
+    return () => ro.disconnect();
+  }, [syncTurnSpacerAndScroll, messages.length, activeTurnAnchorId]);
 
   // Abort ongoing response when component unmounts
   useEffect(() => {
@@ -713,6 +772,10 @@ export function ChatComponent() {
 
   // ── Conversation Handlers ──
   const handleStartNewChat = async () => {
+    pendingAnchorScrollRef.current = null;
+    pendingScrollBottomRef.current = false;
+    setActiveTurnAnchorId(null);
+    setTurnSpacerHeight(0);
     setMessages([]);
     setValue("");
     setIsHistoryOpen(false);
@@ -742,11 +805,17 @@ export function ChatComponent() {
     setStoredActiveConversationId(conv.id);
     try {
       const detail = await fetchConversationDetail(conv.id);
+      pendingScrollBottomRef.current = true;
+      setActiveTurnAnchorId(null);
+      setTurnSpacerHeight(0);
       setMessages(mapDetailMessages(detail.messages));
       setIsBackendSynced(true);
     } catch {
       setHistoryError("Unable to load messages for selected conversation.");
       if (conv.messages && conv.messages.length > 0) {
+        pendingScrollBottomRef.current = true;
+        setActiveTurnAnchorId(null);
+        setTurnSpacerHeight(0);
         setMessages(conv.messages as Message[]);
       } else {
         setMessages([]);
@@ -804,6 +873,10 @@ export function ChatComponent() {
     setStudentUser(null);
     setNbnStatus(null);
     setSavedConversations([]);
+    pendingAnchorScrollRef.current = null;
+    pendingScrollBottomRef.current = false;
+    setActiveTurnAnchorId(null);
+    setTurnSpacerHeight(0);
     setMessages([]);
     const freshId = generateUUID();
     setSessionId(freshId);
@@ -853,6 +926,8 @@ export function ChatComponent() {
     }
 
     const userMsg: Message = { id: generateUUID(), role: "user", content: text };
+    pendingAnchorScrollRef.current = userMsg.id;
+    setActiveTurnAnchorId(userMsg.id);
     setMessages((p) => [...p, userMsg]);
 
     setValue("");
@@ -1324,16 +1399,14 @@ export function ChatComponent() {
         </AnimatePresence>
 
         {/* ── Messages ── */}
-        <div className="zen-messages-wrap">
-          <AnimatePresence mode="wait">
-            {!hasMessages ? (
+        <div ref={messagesWrapRef} className="zen-messages-wrap">
+          {!hasMessages ? (
               <motion.div
                 key="landing"
                 className="zen-landing"
-                initial={{ opacity: 0, y: 24 }}
+                initial={{ opacity: 0, y: 16 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -12 }}
-                transition={{ duration: 0.55, ease: "easeOut" }}
+                transition={{ duration: 0.35, ease: "easeOut" }}
               >
                 {/* Hero */}
                 <div className="zen-hero">
@@ -1393,20 +1466,22 @@ export function ChatComponent() {
 
               </motion.div>
             ) : (
-              <motion.div
-                key="chat"
-                className="zen-chat-list"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                transition={{ duration: 0.3 }}
-              >
+              <div key="chat" className="zen-chat-list">
                 {messages.map((msg, idx) => (
                   <motion.div
                     key={msg.id}
+                    ref={(el) => {
+                      if (msg.id === activeTurnAnchorId) {
+                        anchorUserMsgRef.current = el;
+                      }
+                      if (idx === messages.length - 1) {
+                        lastMsgRowRef.current = el;
+                      }
+                    }}
                     className={cn("zen-msg-row", msg.role === "user" ? "zen-msg-row--user" : "zen-msg-row--bot")}
                     initial={{ opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
-                    transition={{ duration: 0.35, delay: idx === messages.length - 1 ? 0 : 0 }}
+                    transition={{ duration: 0.25 }}
                   >
                     {/* Avatar */}
                     <div className={cn("zen-avatar", msg.role === "user" ? "zen-avatar--user" : "zen-avatar--bot")}>
@@ -1527,10 +1602,11 @@ export function ChatComponent() {
                     </div>
                   </motion.div>
                 ))}
-                <div ref={messagesEndRef} />
-              </motion.div>
+                {turnSpacerHeight > 0 && (
+                  <div aria-hidden style={{ height: `${turnSpacerHeight}px`, flexShrink: 0 }} />
+                )}
+              </div>
             )}
-          </AnimatePresence>
         </div>
 
         {/* ── Input Bar ── */}
@@ -1652,7 +1728,6 @@ export function ChatComponent() {
               Made by Amit Manmode
             </a>
           </div>
-          <div ref={footerBottomRef} />
         </div>
       </main>
 
